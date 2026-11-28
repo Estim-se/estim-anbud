@@ -931,25 +931,10 @@ def prefix_stats(tokens: list[int], context: int, large: int) -> dict[str, int]:
     }
 
 
-def run_exam(
-    company_id: str,
-    kind: str,
-    *,
-    paid: bool = False,
-    budget_usd: float | None = None,
-    engines: tuple[str, ...] = ENGINES,
-    app: Path = baseline.APP_DIR,
-    app_ref: str = baseline.APP_REF,
-    runner: Engines | None = None,
-    now: datetime | None = None,
-    local_now: datetime | None = None,
-    root: Path | None = None,
-    say: Callable[[str], None] = print,
-    say_total: bool = True,
-    launch_sha: str | None = None,
-) -> Report:
-    """The exam. `say` gets aggregate lines only. Raises ExamError before anything is unpacked when it can't start.
-    With `say_total` false the total over both splits isn't printed: `run_both` prints it once, after both splits."""
+def _start_checks(
+    company_id: str, kind: str, paid: bool, budget_usd: float | None, engines: tuple[str, ...], root: Path | None
+) -> tuple[dict[str, Any], dict[str, float], dict[str, Any] | None]:
+    """The refusals before anything is written: the exam's config and hard stops, and a paid pass's scoring plan."""
     if kind not in KINDS:
         raise ExamError("the exam is heldout or prospective")
     try:  # the errors meant to be shown come before any tender is read; the CLI shows only the type of any other
@@ -970,6 +955,42 @@ def run_exam(
             raise ExamError(str(exc)) from None
         if plan is None:
             raise ExamError("a paid exam needs a scoring plan registered first: anbud freeze plan <co> <file>")
+    return cfg, stops, plan
+
+
+def run_exam(company_id: str, kind: str, *, paid: bool = False, root: Path | None = None, **kwargs: Any) -> Report:
+    """The exam (`_run_exam`). A paid pass holds the company's exam lock while it runs (`freeze.exam_running`): one
+    pass at a time, and the answer store refuses a tender's answers while one of its attempts may still freeze."""
+    if not paid:
+        return _run_exam(company_id, kind, paid=False, root=root, **kwargs)
+    _start_checks(company_id, kind, True, kwargs.get("budget_usd"), kwargs.get("engines", ENGINES), root)  # no lock yet
+    try:
+        with freeze.exam_running(company_id, root):
+            return _run_exam(company_id, kind, paid=True, root=root, **kwargs)
+    except freeze.ExamRunning as exc:
+        raise ExamError(str(exc)) from None
+
+
+def _run_exam(
+    company_id: str,
+    kind: str,
+    *,
+    paid: bool = False,
+    budget_usd: float | None = None,
+    engines: tuple[str, ...] = ENGINES,
+    app: Path = baseline.APP_DIR,
+    app_ref: str = baseline.APP_REF,
+    runner: Engines | None = None,
+    now: datetime | None = None,
+    local_now: datetime | None = None,
+    root: Path | None = None,
+    say: Callable[[str], None] = print,
+    say_total: bool = True,
+    launch_sha: str | None = None,
+) -> Report:
+    """The exam. `say` gets aggregate lines only. Raises ExamError before anything is unpacked when it can't start.
+    With `say_total` false the total over both splits isn't printed: `run_both` prints it once, after both splits."""
+    cfg, stops, plan = _start_checks(company_id, kind, paid, budget_usd, engines, root)
     now = now or datetime.now(UTC)
     local_now = local_now or datetime.now()
     try:

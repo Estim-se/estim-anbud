@@ -39,6 +39,7 @@ from anbud.store import StoreError, canonical, check_run_id, private_dirs
 
 LEDGER = "ledger.jsonl"
 LOCK = "ledger.lock"
+EXAM_LOCK = "exam.lock"  # beside the sealed ledger: held by a paid exam pass while it runs (`exam_running`)
 FREEZE_KINDS = ("freeze", "manual_freeze_v0")
 PLAN_KIND = "preregistration"  # a scoring plan, frozen before any paid exam
 # An exam attempt: written to the sealed ledger before the exam launches a paid run, so a run that never comes back
@@ -202,6 +203,58 @@ def _locked(ledger: Path, root: Path | None) -> Iterator[None]:
         yield
     finally:
         os.close(fd)
+
+
+class ExamRunning(FreezeError):
+    """Another exam pass holds the company's exam lock."""
+
+
+def _exam_lock(company_id: str, root: Path | None) -> Path:
+    return ledger_file(company_id, sealed=True, root=root).parent / EXAM_LOCK
+
+
+@contextmanager
+def exam_running(company_id: str, root: Path | None = None) -> Iterator[None]:
+    """Held by a paid exam pass for as long as it runs, so the answer store can tell an attempt in flight from one
+    whose run died: the kernel drops the lock when the process ends, however it ends. One pass at a time."""
+    lock = _exam_lock(company_id, root)
+    _check_no_symlinks(lock, root)
+    private_dirs(lock.parent)
+    fd = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ExamRunning("another exam pass is running for this company") from None
+        yield
+    finally:
+        os.close(fd)
+
+
+def exam_in_flight(company_id: str, root: Path | None = None) -> bool:
+    """Whether a paid exam pass holds the company's exam lock now."""
+    lock = _exam_lock(company_id, root)
+    _check_no_symlinks(lock, root)
+    if not lock.exists():
+        return False
+    fd = os.open(lock, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        return False
+    finally:
+        os.close(fd)
+
+
+def open_attempts(company_id: str, tender_id: str, sealed: bool, root: Path | None = None) -> int:
+    """The tender's exam attempts with a started line and no freeze line yet."""
+    tender = f"{_company(company_id)}/{_tender(tender_id)}"
+    found = exam_attempts(records(ledger_file(company_id, sealed, root), root))
+    return sum(
+        a["started"] is not None and a["freeze"] is None for (t, _, _), xs in found.items() if t == tender for a in xs
+    )
 
 
 def _append(ledger: Path, payload: bytes) -> None:
