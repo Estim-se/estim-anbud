@@ -261,14 +261,41 @@ def _ensure_dev(vroot: Path, company_id: str, tender_id: str) -> None:
         sh.append_events(ledger, [sh._assign(tender_id, sh.DEV, "exam", ())])
 
 
-def _catalogs(vroot: Path, root: Path | None) -> None:
+def _catalogs(vroot: Path, root: Path | None, *, refresh: bool = False) -> int:
+    """The data folder's catalogs (and Estim's default recipe beside them) copied into a variant root: those it lacks,
+    and with `refresh` every one. Returns how many it kept that differ from the data folder's."""
     source = (root or paths.data_root()) / "catalogs"
     if not source.is_dir() or source.is_symlink():
-        return
+        return 0
     private_dirs(vroot / "catalogs")
-    for path in source.glob("*.json"):
-        if path.is_file() and not path.is_symlink():
-            shutil.copyfile(path, vroot / "catalogs" / path.name)
+    kept = 0
+    for path in sorted(source.glob("*.json")):
+        if not path.is_file() or path.is_symlink():
+            continue
+        target = vroot / "catalogs" / path.name
+        if refresh or not target.is_file():
+            shutil.copyfile(path, target)
+        elif target.read_bytes() != path.read_bytes():
+            kept += 1
+    return kept
+
+
+def pin_catalogs(company_id: str, root: Path | None = None) -> int:
+    """Each variant root's catalogs, the same for both splits. Until the exam's first attempt is on record, every
+    invocation refreshes them from the data folder, before either split; from then on they are pinned, so a frozen
+    run rebuilds at $0 on the catalog it priced on and the old engine's matched settings stay as they were. Returns
+    how many pinned copies differ from the data folder's: a count, never a name."""
+    try:
+        attempted = bool(freeze.exam_attempts(freeze.records(freeze.ledger_file(company_id, True, root), root)))
+    except freeze.FreezeError as exc:
+        raise ExamError(f"the sealed ledger: {exc}") from None
+    kept = 0
+    for kind in ORDER:
+        for variant in VARIANTS:
+            vroot = variant_root(company_id, kind, variant, root)
+            if vroot.is_dir() and not vroot.is_symlink():
+                kept += _catalogs(vroot, root, refresh=not attempted)
+    return kept
 
 
 def quarantine(company_id: str, kind: str, tender_id: str, root: Path | None = None) -> dict[str, Any]:
@@ -1720,6 +1747,11 @@ def run_both(
                 app_ref = gate.pin_app()
             except baseline.BaselineError as exc:
                 raise _stop(f"the app can't be exported: {exc}") from None
+    if kept := pin_catalogs(company_id, root):  # before either split, so both price on one catalog
+        say(
+            f"warning: {kept} catalog copies differ from the data folder's; the exam keeps the copies its runs priced "
+            "on, pinned at its first attempt"
+        )
     reports = [
         run_exam(
             company_id,
