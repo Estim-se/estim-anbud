@@ -514,6 +514,8 @@ def _summary_sections(record_dir: Path) -> tuple[dict[str, Any] | None, dict[str
 
 
 _PREFIX = re.compile(r"estimated prefix: (\d+) tokens")
+_PREP_FILES = re.compile(r"^documents: (\d+)$", re.M)  # `anbud prep`'s summary lines
+_PREP_HITS = re.compile(r"^cache_hits: (\d+)$", re.M)
 _TILES = re.compile(r"^  tiles for page cards: (\d+)$", re.M)
 _KALKYL_HIGH = re.compile(r"^cost_usd_est_high: ([\d.]+)$", re.M)
 _KALKYL_COST = re.compile(r"^cost_usd: ([\d.]+)$", re.M)
@@ -577,6 +579,7 @@ class Engines:
         self._app_root: Path | None = None
         self._app_sha: str | None = None
         self._tiles: dict[str, int] = {}  # tender -> the tiles its Granskning dry run says the page cards would read
+        self._prep_files: dict[tuple[str, str], tuple[int, int]] = {}  # (tender, input) -> files, of them cached
 
     def _anbud(self, vroot: Path, args: list[str], log_name: str) -> subprocess.CompletedProcess[str]:
         env = {k: v for k, v in os.environ.items() if k not in CHILD_ENV_DROP}
@@ -589,9 +592,17 @@ class Engines:
         return proc
 
     def prep(self, vroot: Path, company_id: str, tender_id: str, log_name: str) -> str | None:
-        """None when prep finished, else the category of its stop (`prep_stop`)."""
+        """None when prep finished, else the category of its stop (`prep_stop`). A finished prep's summary says how
+        many files it prepared and how many of them came from the prep cache (`prep_files`)."""
         proc = self._anbud(vroot, ["prep", company_id, tender_id], log_name)
+        files, hits = _PREP_FILES.search(proc.stdout), _PREP_HITS.search(proc.stdout)
+        if proc.returncode == 0 and files and hits:
+            self._prep_files[tender_id, vroot.name] = (int(files.group(1)), int(hits.group(1)))
         return prep_stop(proc.returncode, proc.stderr)
+
+    def prep_files(self) -> dict[tuple[str, str], tuple[int, int]]:
+        """Per (tender, input) prepared in this pass: its files and, of them, those from the prep cache."""
+        return dict(self._prep_files)
 
     def granskning_estimate(self, vroot: Path, company_id: str, tender_id: str, log_name: str) -> int | None:
         proc = self._anbud(vroot, ["run", company_id, tender_id, "--dry-run"], log_name)
@@ -857,6 +868,7 @@ class Report:
     prep_failed: int = 0
     prep_stops: dict[str, int] = field(default_factory=dict)  # by category, one per tender that stopped
     prep_stops_kept: int = 0  # of those, stops kept from an earlier pass: the tender wasn't read again
+    prep_cache: dict[str, int] = field(default_factory=dict)  # tenders, files and cache hits of this pass's preps
     documents: int = 0
     skipped_by_type: dict[str, int] = field(default_factory=dict)
     pages: int = 0
@@ -1022,6 +1034,11 @@ def run_exam(
         report.prep_failed += not ok
         if ok:
             ready.append(t)
+            for (tender_id, _), (files, hits) in runner.prep_files().items():
+                if tender_id == t:
+                    report.prep_cache["files"] = report.prep_cache.get("files", 0) + files
+                    report.prep_cache["hits"] = report.prep_cache.get("hits", 0) + hits
+            report.prep_cache["tenders"] = report.prep_cache.get("tenders", 0) + 1
             tender = paths.dev_tender_dir(company_id, t, variant_root(company_id, kind, "granskning", root))
             summary = _summary(tender)
             report.documents += int(summary.get("documents") or 0)
@@ -1296,6 +1313,16 @@ def run_exam(
     _write_exam(exam, stamp, report, records, runs)
     _say(report, say, say_total)
     return report
+
+
+def _prep_cache_line(reports: list[Report]) -> str | None:
+    """How many of the files this invocation's preps read came from the prep cache, over both splits, so a cold
+    re-prep (a change to prep's code, its models or its libraries) shows before a paid pass. Only when 2 or more
+    tenders were prepared: a count of one would be that tender's file count."""
+    found = {k: sum(r.prep_cache.get(k, 0) for r in reports) for k in ("tenders", "files", "hits")}
+    if found["tenders"] < 2 or not found["files"]:
+        return None
+    return f"prep: {found['hits']} of {found['files']} files from the prep cache, over both splits"
 
 
 def _median(values: list[int]) -> int:
@@ -1745,6 +1772,8 @@ def run_both(
     for report in reports:
         report.combined = {**total, **({"paid": report.combined["paid"]} if "paid" in report.combined else {})}
     _say_combined(total, say, dry_runs=not paid)
+    if not paid and (line := _prep_cache_line(reports)):
+        say(line)
     if paid:
         if tuple(sorted(engines)) == tuple(sorted(ENGINES)) and not any(r.owed for r in reports):
             _say_paid(paid_summary(company_id, root), say)
