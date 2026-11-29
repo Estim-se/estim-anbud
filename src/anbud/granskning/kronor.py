@@ -5,6 +5,8 @@
 - Contract formulas (vite per week, security, index drift, wage step) are computed here from the flag's named inputs;
   `FORMULA_INPUTS` lists the names, for lens prompts.
 - The calc's own figures (`CalcPost`) price a quantity gap on a post when they can, before the catalog.
+- A missing post takes a unit price only with a quantity: an unknown one is never one unit. Without one, or when the
+  catalog can't price it, hours above zero price it; else it stays unpriced.
 """
 
 from __future__ import annotations
@@ -43,6 +45,9 @@ FORMULA_INPUTS: dict[str, dict[str, str]] = {
         "hourly_rate": "the hourly rate in SEK; the catalog's if left out",
     },
 }
+
+
+NO_CATALOG = "ingen katalog"
 
 
 class _Unpriced(Exception):
@@ -118,7 +123,7 @@ def _catalog_cost(basis: MoneyBasis, catalog: Catalog | None, post: CalcPost | N
     """The catalog item the basis names, by its catalog id first, then by name (or the calc post's text), and its unit
     cost."""
     if catalog is None:
-        raise _Unpriced("ingen katalog")
+        raise _Unpriced(NO_CATALOG)
     candidates = [
         catalog.find(basis.catalog_id) if basis.catalog_id else None,
         catalog.lookup(basis.item),
@@ -139,6 +144,11 @@ Source = str | None  # "catalog" (an item or the catalog's rate), "calc" (the ca
 
 def _rate_source(catalog: Catalog | None) -> Source:
     return "calc" if catalog is not None and catalog.hourly_rate_from_calc else "catalog"
+
+
+def no_amount(basis: MoneyBasis) -> bool:
+    """A missing post with no quantity and no hours above zero: there is nothing to price."""
+    return basis.kind == "missing_post" and basis.quantity is None and (basis.hours or 0) <= 0
 
 
 def _priced(
@@ -164,14 +174,17 @@ def _priced(
         item, cost = _catalog_cost(basis, catalog, post)
         return basis.quantity * cost, f"Mängd som fattas: {basis.quantity:g} {unit} {item.name}", "catalog"
     # missing_post
-    quantity = basis.quantity if basis.quantity is not None else 1.0
-    try:
-        item, cost = _catalog_cost(basis, catalog, None)
-    except _Unpriced:
-        if basis.hours is not None:
-            return basis.hours * _rate(catalog), f"Saknad post: {basis.hours:g} h arbete", _rate_source(catalog)
-        raise
-    return quantity * cost, f"Saknad post: {quantity:g} {basis.unit or item.unit} {item.name}", "catalog"
+    unpriced = _Unpriced("saknar mängd" if catalog is not None else NO_CATALOG)
+    if basis.quantity is not None:
+        try:
+            item, cost = _catalog_cost(basis, catalog, None)
+            text = f"Saknad post: {basis.quantity:g} {basis.unit or item.unit} {item.name}"
+            return basis.quantity * cost, text, "catalog"
+        except _Unpriced as why:
+            unpriced = why
+    if basis.hours and basis.hours > 0:
+        return basis.hours * _rate(catalog), f"Saknad post: {basis.hours:g} h arbete", _rate_source(catalog)
+    raise unpriced
 
 
 def price(

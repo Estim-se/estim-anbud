@@ -5,7 +5,7 @@
      "items": [{"id": "...", "name": "...", "unit": "st", "unit_price": 0.0, "hours": 0.0, "category": "..."}]}
 
 - `unit_price` is the material (list) price per unit in SEK, without labour; `hours` is the labour per unit. One unit
-  costs `hours x hourly_rate + unit_price`. Either may be null.
+  costs `hours x hourly_rate + unit_price`. Either may be null; an item with neither above zero has no figures.
 - `hourly_rate` 0 means the rate isn't set: hours can't be priced then.
 - Every figure priced from a catalog carries its `label` wherever it is shown.
 """
@@ -90,7 +90,7 @@ class Catalog(_Model):
 
     def unit_cost(self, item: CatalogItem) -> float | None:
         """Labour plus material for one unit, or None when it can't be priced (no figures, or hours without a rate)."""
-        if item.unit_price is None and item.hours is None:
+        if not item.unit_price and not item.hours:  # both zero or empty: no figures, never 0 kr
             return None
         if item.hours and self.hourly_rate <= 0:
             return None
