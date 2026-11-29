@@ -241,6 +241,13 @@ def test_a_kalkyl_run_that_doesnt_count_never_makes_ten(tender: Path, kw: dict[s
     assert report["beside"]["kalkyl_spread"] == pytest.approx(4.0)  # every run given
 
 
+def test_an_old_runs_missing_fields_dont_stop_the_scoring(tender: Path) -> None:
+    run = _calc(tender, "k-old", 100.0, frozen=None, code={"harness_sha": "b" * 40, "dirty": False})
+    (tender / "kalkyl" / run / "result.json").write_text(json.dumps({"totals": {"total": "100"}}))
+    [scored] = _score(calcs=[run])["kalkyl"]
+    assert scored["assumed_share"] is None and scored["why_not_counted"] == "not this checkout's engine code"
+
+
 def _arm(tender: Path, out: Path, arm: str, run_id: str, flags: list[Any], placement: str) -> str:
     posts = _ingest((out / "arms" / ("unplanted" if arm == "unplanted" else "planted") / "calc.xlsx").read_bytes())
     items = [Item(flag=f, fingerprint=fingerprint(f), lenses=["x"], placement=placement) for f in flags]

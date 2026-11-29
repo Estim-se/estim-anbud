@@ -184,18 +184,18 @@ def planted(tender: Path, runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def kalkyl_run(store: RunStore, tender: Path, run_id: str) -> dict[str, Any]:
     out = tender / "kalkyl" / check_run_id(run_id)
     summary, totals = _json(out / "summary.json"), _json(out / "result.json")["totals"]
-    total = float(totals["total"])
-    why = None if summary.get("frozen") and summary.get("complete") else "not finished"
-    if why is None and summary.get("base_run"):
-        why = "not fresh"
+    total, assumed = float(totals["total"]), totals.get("assumed_total")  # the oldest runs have no assumed total
+    why = "not fresh" if summary.get("base_run") else None
     why = why or _not_shipped(summary.get("code") or {}, store.events(run_id))
+    if why is None and not (summary.get("frozen") and summary.get("complete")):
+        why = "not finished"
     basis = [summary.get("inputs"), summary.get("catalog"), summary.get("recipe"), "group_pass" in summary]
     return {
         "run_id": run_id,
         "cost_usd": round(store.run_spend(run_id), 4),
         "cards": summary.get("cards"),  # page cards stored by an earlier run cost this one nothing
         "total_sek": total,
-        "assumed_share": round(float(totals["assumed_total"]) / total, 4) if total else None,
+        "assumed_share": round(float(assumed) / total, 4) if assumed is not None and total else None,
         "posts": {
             name: summary.get(name)
             for name in ("posts", "posts_priced", "posts_missing_quantity", "posts_missing_price", "lines_not_handled")
