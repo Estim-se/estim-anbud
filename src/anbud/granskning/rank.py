@@ -25,7 +25,7 @@ from anbud.granskning.catalog import Catalog
 from anbud.granskning.contracts import CalcPost, LensResult
 from anbud.granskning.corpus import Corpus
 from anbud.granskning.items import Item
-from anbud.granskning.kronor import is_minor, price, ranking_kronor
+from anbud.granskning.kronor import is_minor, no_amount, price, ranking_kronor
 from anbud.granskning.settings import Settings
 from anbud.models import MoneyBasis
 from anbud.selection import excluded_counts, excluded_label
@@ -39,14 +39,16 @@ def price_items(
     items: list[Item], catalog: Catalog | None, calc_posts: dict[str, CalcPost], settings: Settings
 ) -> list[Item]:
     """Kronor for each item: from the verifier's corrected money basis when it gave one and didn't refute the flag,
-    then from the flag's own, then from the merged lens flags', the first that prices."""
+    then from the flag's own, then from the merged lens flags', the first that prices. A correction to a missing post
+    with no amount (`no_amount`) stands as unpriced: the lens amounts it took out never come back."""
     out = []
     for item in items:
         own = [item.flag.money_basis]
         own += [f.money_basis for f in item.source_flags if f.money_basis not in own]
         bases = list(own)
         if item.verdict and item.verdict.verdict != "refuted" and item.verdict.corrected_money_basis:
-            bases.insert(0, _keep_catalog_id(item.verdict.corrected_money_basis, own))
+            corrected = _keep_catalog_id(item.verdict.corrected_money_basis, own)
+            bases = [corrected] if no_amount(corrected) else [corrected, *own]
         priced = [price(basis, catalog, calc_posts, settings) for basis in bases]
         kronor = next((k for k in priced if k.priced), priced[0])
         out.append(item.model_copy(update={"kronor": kronor, "minor": is_minor(kronor, item.flag, settings)}))

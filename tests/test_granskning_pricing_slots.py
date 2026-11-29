@@ -9,11 +9,15 @@ import shutil
 from pathlib import Path
 
 import pytest
-from _granskning_synth import CALC_POSTS, basis, catalog, flag
+from _granskning_synth import CALC_POSTS, basis, catalog, flag, lens_result
 
 from anbud.granskning.catalog import Catalog, CatalogItem
+from anbud.granskning.items import Kronor
 from anbud.granskning.kronor import is_minor, price
+from anbud.granskning.merge import items_from_results
+from anbud.granskning.rank import price_items
 from anbud.granskning.settings import CONFIG_DIR, Settings, load_settings
+from anbud.models import MoneyBasis, Verdict
 
 S = load_settings()
 
@@ -93,16 +97,18 @@ def test_a_stated_quantity_of_one_stays_priced() -> None:
 
 
 def test_with_only_hours_the_hours_are_priced_even_when_the_item_has_a_unit_price() -> None:
-    """Mutation: `if basis.hours:` -> `if False:`."""
+    """Mutation: `if basis.hours and basis.hours > 0:` -> `if False:`."""
     k = price(basis(item="Vägguttag", hours=40), catalog(), {}, S)
     assert k.priced and k.point == 40 * 500 and k.label.startswith("Saknad post: 40 h arbete")
     no_rate = price(basis(item="Vägguttag", hours=40), catalog(hourly_rate=0), {}, S)
     assert not no_rate.priced and no_rate.reason == "katalogen saknar timpris"
 
 
-def test_zero_hours_never_turn_an_unknown_quantity_into_0_kr() -> None:
-    """Mutation: `if basis.hours:` -> `if basis.hours is not None:`."""
-    k = price(basis(item="Vägguttag", hours=0), catalog(), {}, S)
+@pytest.mark.parametrize("hours", [0, -5])
+def test_hours_that_are_not_above_zero_never_price_an_unknown_quantity(hours: float) -> None:
+    """Mutations: `if basis.hours and basis.hours > 0:` -> `if basis.hours is not None:` (0), or -> `if basis.hours:`
+    (-5)."""
+    k = price(basis(item="Vägguttag", hours=hours), catalog(), {}, S)
     assert not k.priced and k.reason == "saknar mängd"
 
 
@@ -114,6 +120,64 @@ def test_a_quantity_still_comes_before_the_hours_and_the_hours_before_the_catalo
     assert fallback.priced and fallback.point == 40 * 500
     neither = price(basis(item="Laddbox", quantity=3), catalog(), {}, S)
     assert not neither.priced and neither.reason == "posten finns inte i katalogen"
+
+
+# --- a verifier's correction -------------------------------------------------------------------------------------
+
+LENS = basis(item="Vägguttag", catalog_id="i2", quantity=24)  # priced at 24 x 350
+LENS_POINT = 24 * 350
+
+
+def _corrected(correction: MoneyBasis, *lens_bases: MoneyBasis, verdict: str = "partly") -> Kronor:
+    """The kronor of one flag, merged from one lens per basis, after the verifier's verdict."""
+    results = [lens_result(f"l{n}", [flag(f"l{n}", f"Krav {n}.", money_basis=b)]) for n, b in enumerate(lens_bases)]
+    (item,) = items_from_results(results)
+    assert [f.money_basis for f in item.source_flags] == (list(lens_bases) if len(lens_bases) > 1 else [])
+    fields = {"electrical_scope": True, "covered_by_calc": False, "would_be_wrong_if": "x"}
+    answer = Verdict(fingerprint=item.fingerprint, verdict=verdict, corrected_money_basis=correction, **fields)
+    (priced,) = price_items([item.model_copy(update={"verdict": answer})], catalog(), {}, S)
+    assert priced.kronor is not None
+    return priced.kronor
+
+
+@pytest.mark.parametrize("verdict", ["confirmed", "partly"])
+@pytest.mark.parametrize("hours", [None, 0, -5])
+@pytest.mark.parametrize(
+    "lens_bases", [(LENS,), (basis(item="Laddbox", quantity=1), LENS)], ids=["own flag", "merged flag"]
+)
+def test_a_correction_without_an_amount_never_brings_back_a_lens_quantity(
+    lens_bases: tuple[MoneyBasis, ...], hours: float | None, verdict: str
+) -> None:
+    """Mutations in `price_items`: `[corrected] if` -> `[corrected, own[0]] if` (own flag), or -> `[corrected,
+    *own[1:]] if` (merged flag)."""
+    correction = basis(item="Vägguttag", catalog_id="i2", hours=hours)
+    k = _corrected(correction, *lens_bases, verdict=verdict)
+    assert not k.priced and k.reason == "saknar mängd" and k.basis == correction
+
+
+def test_a_correction_with_a_quantity_or_only_hours_still_prices() -> None:
+    """Mutation: `else [corrected, *own]` -> `else own` in `price_items`."""
+    assert _corrected(basis(item="Vägguttag", quantity=3), LENS).point == 3 * 350
+    assert _corrected(basis(item="Vägguttag", hours=10), LENS).point == 10 * 500
+
+
+def test_a_correction_with_a_quantity_the_catalog_cant_price_still_falls_back() -> None:
+    """Mutation: `basis.quantity is None and` dropped from `no_amount`."""
+    own = _corrected(basis(item="Laddbox", quantity=3), LENS)
+    assert own.point == LENS_POINT and own.basis == LENS
+    merged = _corrected(basis(item="Laddbox", quantity=3), basis(item="Laddbox", quantity=1), LENS)
+    assert merged.point == LENS_POINT and merged.basis == LENS
+
+
+@pytest.mark.parametrize("kind", ["quantity_gap", "hours_gap"])
+def test_a_quantity_or_hours_gap_correction_without_an_amount_still_falls_back(kind: str) -> None:
+    """Unchanged on purpose. Mutation: `basis.kind == "missing_post" and` dropped from `no_amount`."""
+    assert _corrected(basis(kind=kind, item="Vägguttag"), LENS).point == LENS_POINT
+
+
+def test_a_refuted_verdicts_correction_is_still_ignored() -> None:
+    """Mutation: `item.verdict.verdict != "refuted" and` dropped from `price_items`."""
+    assert _corrected(basis(item="Vägguttag"), LENS, verdict="refuted").point == LENS_POINT
 
 
 # --- the verifier's reserved places ------------------------------------------------------------------------------

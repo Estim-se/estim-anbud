@@ -146,6 +146,11 @@ def _rate_source(catalog: Catalog | None) -> Source:
     return "calc" if catalog is not None and catalog.hourly_rate_from_calc else "catalog"
 
 
+def no_amount(basis: MoneyBasis) -> bool:
+    """A missing post with no quantity and no hours above zero: there is nothing to price."""
+    return basis.kind == "missing_post" and basis.quantity is None and (basis.hours or 0) <= 0
+
+
 def _priced(
     basis: MoneyBasis, catalog: Catalog | None, posts: dict[str, CalcPost], settings: Settings
 ) -> tuple[float, str, Source]:
@@ -177,7 +182,7 @@ def _priced(
             return basis.quantity * cost, text, "catalog"
         except _Unpriced as why:
             unpriced = why
-    if basis.hours:
+    if basis.hours and basis.hours > 0:
         return basis.hours * _rate(catalog), f"Saknad post: {basis.hours:g} h arbete", _rate_source(catalog)
     raise unpriced
 
