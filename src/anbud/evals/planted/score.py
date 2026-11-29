@@ -192,7 +192,7 @@ class RunFlags(_Model):
     placements: dict[str, str] = Field(default_factory=dict, description="Report placement by flag fingerprint")
 
 
-SEEN = ("shown", "generic")
+SEEN = ("shown", "shown_unpriced", "generic")
 
 
 class PlantScore(_Model):
@@ -204,14 +204,14 @@ class PlantScore(_Model):
     structural: bool
     arms: dict[str, Literal["caught", "unresolved", "missed"]]
     seen: dict[str, bool] = Field(
-        default_factory=dict, description="A matching flag was placed where the estimator sees it (shown or generic)"
+        default_factory=dict, description="A matching flag was placed where the estimator sees it (one of SEEN)"
     )
 
 
 class Recall(_Model):
     plants: int
     caught: int
-    seen: int = Field(description="Caught by a flag placed shown or generic")
+    seen: int = Field(description="Caught by a flag placed where the estimator sees it (SEEN)")
     unresolved: int
     recall: float | None
     kronor_plants: float

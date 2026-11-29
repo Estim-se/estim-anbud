@@ -28,9 +28,6 @@ def _run(args: argparse.Namespace) -> int:
 
 
 def _eval(args: argparse.Namespace) -> int:
-    if args.kind not in ("heldout", "prospective", "exam"):
-        print(f"anbud eval {args.kind}: not built yet", file=sys.stderr)
-        return NOT_BUILT
     refusal = held_out_refusal()
     if refusal:
         print(f"anbud eval {args.kind}: refused: {refusal}", file=sys.stderr)
@@ -588,6 +585,10 @@ def main(argv: list[str] | None = None) -> int:
         from anbud.schema_check import main as schema_check_main
 
         return schema_check_main(argv[1:])
+    if argv[:2] == ["eval", "dev"]:
+        from anbud.evals.dev import dev_main
+
+        return dev_main(argv[2:])
     if argv and argv[0] == "plant":
         from anbud.evals.planted.cli import plant_main
 
@@ -606,7 +607,7 @@ def main(argv: list[str] | None = None) -> int:
     from anbud.granskning.command import add_arguments as add_run_arguments
 
     add_run_arguments(run)
-    ev = sub.add_parser("eval", help="evals (dev now; held-out and prospective from phase 2, never from an agent)")
+    ev = sub.add_parser("eval", help="evals: dev scores stored dev runs (`anbud eval dev -h`); the rest are the exam")
     ev.add_argument(
         "kind",
         choices=["dev", "heldout", "prospective", "exam"],
