@@ -12,7 +12,7 @@ import pytest
 from kalkyl_synthetic import cite, obj, req
 
 from anbud.granskning.catalog import Catalog, CatalogItem
-from anbud.kalkyl.price import OVERLAP_NOTE, Post, build_posts, count_objects, price_posts, totals_of
+from anbud.kalkyl.price import ASSUMED_NOTE, OVERLAP_NOTE, Post, build_posts, count_objects, price_posts, totals_of
 from anbud.kalkyl.recipe import Recipe, RecipeItem, bind
 from anbud.kalkyl.records import QuantityRecord, VerifiedRecord
 
@@ -155,14 +155,152 @@ def test_a_requirement_for_a_room_type_still_replaces_its_item_in_that_room_type
     assert not any(_having(p, OVERLAP_NOTE) for p in posts)
 
 
-def test_a_requirement_per_apartment_still_replaces_no_room_and_adds_no_note() -> None:
-    """Unchanged on purpose: both are counted. Mutation: in `_replaces_in`, `return r.per_object` -> `return "*"`."""
-    per = _item("req", "per_object", quantity=2, per_object="apartment")
-    per["citations"] = [cite("req", "2 uttag per lägenhet")]
-    posts = _posts(_whole(), per)
+def _per(kind: str, quantity: int | None = 2, **kw: Any) -> dict:
+    """A requirement per object; with a quantity, its quote writes it."""
+    record = _item("req", "per_object", per_object=kind, **({"quantity": quantity} if quantity else {}), **kw)
+    record["citations"] = [cite("req", f"{quantity} uttag" if quantity else "extra uttag")]
+    return record
+
+
+def _sockets(posts: list[Post]) -> Decimal:
+    return sum((p.quantity or Decimal(0) for p in posts if p.catalog_id == SOCKET), Decimal(0))
+
+
+@pytest.mark.parametrize(("kind", "quantity"), [("apartment", 4), ("room", 12)])
+@pytest.mark.parametrize("first", ["whole", "requirement"])
+def test_an_item_per_apartment_or_room_replaces_no_room_and_both_posts_say_to_check(
+    first: str, kind: str, quantity: int
+) -> None:
+    """Mutation: `or (r.quantity_source == "per_object" and r.per_object in SPANS_ROOMS)` dropped: no note."""
+    records = [_whole(), _per(kind)]
+    posts = _posts(*(records if first == "whole" else reversed(records)))
+    assert _recipe_quantities(posts) == FULL_RECIPE and _sockets(posts) == 22 + quantity  # the totals don't change
+    (own,) = [p for p in posts if p.name == "Uttag"]
+    assert own.quantity == quantity and own.notes == [
+        f"{OVERLAP_NOTE}: receptet räknar också posten i sovrum, vardagsrum"
+    ]
+    for p in posts:
+        if p.mapped_by == "recept":
+            wanted = [f"{OVERLAP_NOTE}: posten anges också för sig i block req"] if p.catalog_id == SOCKET else []
+            assert _having(p, OVERLAP_NOTE) == wanted
+
+
+@pytest.mark.parametrize("kind", ["apartment", "room"])
+@pytest.mark.parametrize(
+    ("whole", "extra"),
+    [
+        ({}, {"catalog_id": "stege", "unit": "m"}),
+        ({"scope": "option"}, {}),
+        ({"scope": "excluded"}, {}),
+        ({"scope": "other_trade"}, {}),
+        ({}, {"scope": "option"}),
+        ({}, {"additive": True}),
+        ({}, {"quantity_source": "lump_sum", "quantity": None}),
+        (None, {}),
+    ],
+    ids=["no-such-item", "option", "excluded", "other-trade", "own-option", "additive", "stray-kind", "no-passage"],
+)
+def test_an_item_per_apartment_or_room_gets_no_note_when_nothing_in_the_total_can_overlap(
+    whole: dict | None, extra: dict, kind: str
+) -> None:
+    """Mutations, one per case it decides: `m.catalog_id == item and` dropped (no-such-item); `and
+    m.record.record.scope in IN_CONTRACT` dropped (option, excluded, other-trade); `and r.scope in IN_CONTRACT` dropped
+    in `build_posts` (own-option); `and not r.additive` dropped (additive); `r.quantity_source == "per_object" and`
+    dropped (stray-kind: a lump sum that also names a kind, left as it was); `if not same:` -> `if False:` in
+    `_note_overlaps` (no-passage)."""
+    posts = _posts(*([] if whole is None else [_whole(**whole)]), {**_per(kind), **extra})
+    assert len(posts) == (1 if whole is None else 4)  # the requirement's own post and the recipe's three
+    assert not any(_having(p, OVERLAP_NOTE) for p in posts)
+
+
+def test_an_item_per_apartment_gets_no_note_once_another_requirement_replaced_the_recipes() -> None:
+    """Mutation: in `build_posts`, `if not by:` -> `if True:`: the replaced sockets come back, with overlap notes."""
+    posts = _posts(_whole(), _item("a", quantity=20), _per("apartment"))
+    assert _recipe_quantities(posts) == {(CEILING, "living_room"): 4}
+    assert not any(_having(p, OVERLAP_NOTE) for p in posts)
+
+
+# --- additive requirements ---------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        _item("req", quantity=7, additive=True),
+        _item("req", quantity=7, location="förråd", additive=True),
+        _item("req", "lump_sum", additive=True),
+        _item("req", "missing", additive=True),
+    ],
+    ids=["stated", "located", "lump-sum", "missing"],
+)
+def test_an_additive_requirement_replaces_nothing_across_rooms_and_gets_no_note(record: dict) -> None:
+    """Mutation: `and not r.additive` dropped in `build_posts`: the stated one replaces the sockets, and the others
+    get overlap notes."""
+    posts = _posts(_whole(), record)
     assert _recipe_quantities(posts) == FULL_RECIPE
     (own,) = [p for p in posts if p.name == "Uttag"]
-    assert own.quantity == 4 and not own.notes
+    assert own.quantity == {"stated": 7, "lump_sum": 1, "missing": None}[record["quantity_source"]]
+    assert not any(_having(p, text) for p in posts for text in (OVERLAP_NOTE, REPLACES, COVERED))
+
+
+@pytest.mark.parametrize("first", ["whole", "requirement"])
+def test_an_additive_requirement_for_a_room_type_adds_to_the_recipes_count_there(first: str) -> None:
+    """Mutation: `and not r.additive` dropped in `build_posts`: the bedrooms' 12 are replaced."""
+    records = [_whole(), _per("bedroom", additive=True)]
+    posts = _posts(*(records if first == "whole" else reversed(records)))
+    (bedroom,) = [p for p in posts if p.catalog_id == SOCKET and p.lines[0].per == "bedroom"]
+    assert bedroom.quantity == 12 + 8 and _sockets(posts) == 22 + 8 and len(posts) == 3
+    assert not any(_having(p, text) for p in posts for text in (OVERLAP_NOTE, REPLACES, COVERED, REPEATED))
+
+
+def test_an_additive_requirement_never_makes_a_passage_fully_covered() -> None:
+    """Mutation: `and not r.additive` dropped in `build_posts`: the sockets are gone and the passage is covered."""
+    posts = _posts(
+        _whole(), _item("a", quantity=20, additive=True), _item("b", what="Tak", catalog_id=CEILING, quantity=6)
+    )
+    assert _recipe_quantities(posts) == {(SOCKET, "bedroom"): 12, (SOCKET, "living_room"): 10}
+    assert not any(_having(p, COVERED) for p in posts)
+    (tak,) = [p for p in posts if p.name == "Tak"]
+    assert _having(tak, REPLACES) == [f"{REPLACES}vardagsrum 4 st"]
+
+
+def test_an_additive_requirement_still_adds_to_the_one_that_replaced_the_recipe() -> None:
+    """Mutation: `if r.per_object:` -> `if r.per_object == "hall":` in `_replaces_in`: the recipe's 12 come back as a
+    conflict, without the note."""
+    extra = {**_per("bedroom", 1, additive=True), "citations": [cite("extra", "1 uttag")]}
+    posts = _posts(_whole(), _per("bedroom"), extra)
+    (bedroom,) = [p for p in posts if p.catalog_id == SOCKET and p.lines[0].per == "bedroom"]
+    assert bedroom.quantity == 8 + 4
+    assert _having(bedroom, REPLACES) == [f"{REPLACES}sovrum 12 st"]
+
+
+@pytest.mark.parametrize("first", ["whole", "requirement"])
+def test_an_additive_requirement_without_a_count_never_counts_the_recipes_figure_twice(first: str) -> None:
+    """Mutation: `None if r.additive and (per, cid) in kept else recipe` -> `recipe`: 24, the recipe's 12 twice."""
+    records = [_whole(), _per("bedroom", None, additive=True)]
+    posts = _posts(*(records if first == "whole" else reversed(records)))
+    (bedroom,) = [p for p in posts if p.catalog_id == SOCKET and p.lines[0].per == "bedroom"]
+    assert bedroom.quantity == 12 + 4  # one more per bedroom, shown as an assumption
+    assert ASSUMED_NOTE in bedroom.notes and bedroom.level == "Antagande"
+
+
+@pytest.mark.parametrize(
+    ("others", "additive"),
+    [
+        ([], True),
+        ([_whole(scope="option")], True),
+        ([_whole(), _per("bedroom", 1)], True),
+        ([_whole()], False),
+    ],
+    ids=["no-passage", "option-passage", "replaced", "not-additive"],
+)
+def test_otherwise_a_requirement_without_a_count_still_takes_the_recipes(others: list[dict], additive: bool) -> None:
+    """Unchanged. Mutations: `and (per, cid) in kept` dropped (no-passage); `and v.record.scope in IN_CONTRACT` dropped
+    from `kept` (option-passage); `if not _replacing(c, explicit)` dropped from `kept` (replaced); `r.additive and (per,
+    cid) in kept` -> `not r.additive` (not-additive)."""
+    posts = _posts(*others, _per("bedroom", None, additive=additive, what="Extra"))
+    (line,) = [ln for p in posts for ln in p.lines if ln.record.record.what == "Extra"]
+    assert line.quantity == 12 and line.recipe == "testrecept" and not line.assumed
 
 
 def test_a_fully_covered_passage_leaves_a_note_on_every_post_that_covers_it() -> None:

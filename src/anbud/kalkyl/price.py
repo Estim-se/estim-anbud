@@ -25,8 +25,9 @@ passage becomes one line per recipe item and room type, each citing the passage 
 requirement replaces it: a requirement for that room type replaces its item there, and one that isn't per object
 replaces its item in every room only when it states a quantity and no location. The requirement's post says which
 recipe quantities it replaced, and when a passage is fully covered. A located, lump-sum or missing-quantity
-requirement replaces nothing across rooms; it and the recipe's posts for the same item both stay, with a note to check
-for double counting.
+requirement replaces nothing across rooms, and one per apartment or per room replaces no other room type; it and the
+recipe's posts for the same item both stay, with a note to check for double counting. An additive requirement comes on
+top: it replaces nothing and gets no such note, and without a written count it doesn't take the recipe's own figure.
 
 **Posts.** Requirement lines are grouped by scope, catalog item (or, without one, the normalised description), type
 code, unit family and the object kind they multiply by. Inside a post, lines are grouped by location: the same
@@ -639,6 +640,9 @@ def _apartment_rooms(kind: str) -> set[str]:
 
 Explicit = dict[tuple[str, str], list[VerifiedRecord]]  # (room type or "*", catalog id) -> requirements
 IN_CONTRACT = ("included", "unclear")
+# Object kinds that hold or stand for several of the recipe's room types: a count per one of them replaces none of the
+# others' recipe counts, but may include them.
+SPANS_ROOMS = ("apartment", "room")
 
 
 def _replaces_in(r: QuantityRecord) -> str | None:
@@ -655,6 +659,11 @@ def _replaces_in(r: QuantityRecord) -> str | None:
 def _replacing(c: Count, explicit: Explicit) -> list[VerifiedRecord]:
     """The requirements that replace this recipe count, if any."""
     return explicit.get((c.room, c.item.id), []) + explicit.get(("*", c.item.id), [])
+
+
+def _wanted(v: VerifiedRecord, recipe: BoundRecipe | None) -> list[Count]:
+    """The recipe counts a complete-installation passage calls for."""
+    return recipe.for_rooms(_apartment_rooms(v.record.per_object or "apartment")) if recipe else []
 
 
 def _recipe_lines(v: VerifiedRecord, objects: dict[str, ObjectCount], wanted: list[Count]) -> list[tuple[Count, Line]]:
@@ -674,8 +683,8 @@ def _recipe_lines(v: VerifiedRecord, objects: dict[str, ObjectCount], wanted: li
 
 
 def _note_overlaps(beside: list[Line], made: list[Line]) -> None:
-    """A requirement that replaced nothing and the recipe lines left for its item may count the same work: both posts
-    say so, the recipe's with the requirements' blocks. Passages outside the contract aren't in the total."""
+    """A requirement beside the recipe lines left for its item may count the same work: both posts say so, the
+    recipe's with the requirements' blocks. Passages outside the contract aren't in the total."""
     stated: dict[str | None, list[Line]] = defaultdict(list)
     for ln in beside:
         stated[ln.record.record.catalog_id].append(ln)
@@ -706,16 +715,25 @@ def build_posts(
     dropped: dict[tuple[str, ...], str] = {}
     requirements = [v for v in records if v.record.record_kind == "requirement"]
     explicit: Explicit = defaultdict(list)
-    beside_ids: set[str] = set()  # requirements for a recipe item that replace none of its recipe counts
+    beside_ids: set[str] = set()  # requirements that may overlap the recipe counts they leave in place
     for v in requirements:
         r = v.record
-        if not r.complete_installation and r.catalog_id and r.scope in IN_CONTRACT:
+        if not r.complete_installation and not r.additive and r.catalog_id and r.scope in IN_CONTRACT:
             if _usable(catalog, r.catalog_id, r.unit) is None:
                 where = _replaces_in(r)
-                if where is None:
-                    beside_ids.add(v.id)
-                else:
+                if where is not None:
                     explicit[(where, r.catalog_id)].append(v)
+                if where is None or (r.quantity_source == "per_object" and r.per_object in SPANS_ROOMS):
+                    beside_ids.add(v.id)
+    # The recipe counts that stay in the total. An additive requirement comes on top of them, so one that states no
+    # count never takes the same recipe figure as its own.
+    kept = {
+        (c.room, c.item.id)
+        for v in requirements
+        if v.record.complete_installation and v.record.scope in IN_CONTRACT
+        for c, _ in _recipe_lines(v, objects, _wanted(v, recipe))
+        if not _replacing(c, explicit)
+    }
     own: dict[str, Line] = {}  # requirement -> its line, for the notes on what it replaced
     recipe_made: list[Line] = []
     replaced: dict[str, list[str]] = defaultdict(list)  # requirement -> the recipe quantities it replaced
@@ -723,7 +741,7 @@ def build_posts(
     for v in requirements:
         r = v.record
         if r.complete_installation:
-            wanted = recipe.for_rooms(_apartment_rooms(r.per_object or "apartment")) if recipe else []
+            wanted = _wanted(v, recipe)
             made = []
             for c, ln in _recipe_lines(v, objects, wanted):
                 by = _replacing(c, explicit)
@@ -744,7 +762,7 @@ def build_posts(
         cid = None if problem else r.catalog_id
         per = r.per_object if r.quantity_source == "per_object" else None
         key = (r.scope, cid or "", "" if cid else _norm(r.what), _norm(r.type_code), unit_family(r.unit), per or "")
-        own[v.id] = line_of(v, objects, recipe, cid)
+        own[v.id] = line_of(v, objects, None if r.additive and (per, cid) in kept else recipe, cid)
         groups[key].append(own[v.id])
         if problem:
             dropped.setdefault(key, f"förslag avvisat: {problem}")
