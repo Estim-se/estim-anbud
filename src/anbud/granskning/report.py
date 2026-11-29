@@ -45,6 +45,7 @@ AMOUNT_HIDDEN = "Belopp visas inte: underlaget för mängd, timmar eller villkor
 VERDICT_SCOPE = "Verifieringen gäller fyndet, inte mängd, timmar eller belopp."
 ORDER_NOTE = "Ordningen i den första listan bygger på en intern uppskattning som inte visas."
 OUTSIDE = "Utanför listorna efter intern uppskattning; storleken är inte bedömd"
+INTERNAL_ONLY = "Används bara i den interna sorteringen"
 QUESTIONS = {
     "missing_post": "Finns arbetet redan i kalkylen? Om inte, vilken mängd eller hur många timmar behövs?",
     "quantity_gap": "Vilken total mängd behövs?",
@@ -565,9 +566,9 @@ def build_workbook(
         ("Belopp", AMOUNT_HIDDEN),
         ("Verifiering", VERDICT_SCOPE),
         ("Ordning", ORDER_NOTE),
-        ("Katalog för intern sortering", report.catalog or "Ingen"),
+        ("Katalog för intern sortering", INTERNAL_ONLY if report.catalog else "Ingen"),
         ("Estims standardkatalog i intern sortering", _yes(report.default_catalog)),
-        ("Väsentlighetsgräns", "Används bara i den interna sorteringen"),
+        ("Väsentlighetsgräns", INTERNAL_ONLY),
         ("Dokument i underlaget", report.coverage.documents),
         (OTHER_DISCIPLINE, report.coverage.other_discipline or "0 sidor, 0 dokument"),
         (SEARCH_ONLY, len(report.coverage.search_only_documents)),

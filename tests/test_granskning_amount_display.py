@@ -227,8 +227,8 @@ def test_no_internal_value_is_in_the_page_or_any_sheet(kind: str, formula: str |
     page, wb = render_html(report), _saved(report)
     texts = _texts(page, wb)
     assert {where: hidden.found(text) for where, text in texts.items() if hidden.found(text)} == {}
-    # The catalog's label is kept where the report says what the internal sorting used, and only there.
-    assert [where for where, text in texts.items() if "Syntetisk katalog" in text] == ["Om rapporten"]
+    # The catalog's label isn't shown anywhere: it can include an hourly rate.
+    assert [where for where, text in texts.items() if "Syntetisk katalog" in text] == []
     assert "Estims standard" not in texts["page"]
     for sheet in FLAG_SHEETS:
         for key in BLANK:
@@ -360,11 +360,34 @@ def test_placements_are_relabelled_and_stored_as_before() -> None:
 def test_the_about_sheet_says_what_is_only_internal() -> None:
     """Mutation: `"Katalog för intern sortering"` -> `"Katalog"` in `report.build_workbook`."""
     about = {r[0].value: r[1].value for r in _saved(_report())["Om rapporten"].iter_rows()}
-    assert about["Katalog för intern sortering"] == "Syntetisk katalog"
+    assert about["Katalog för intern sortering"] == "Används bara i den interna sorteringen"
     assert about["Estims standardkatalog i intern sortering"] == "Ja"
     assert about["Väsentlighetsgräns"] == "Används bara i den interna sorteringen"
     assert not {"Katalog", "Estims standardkatalog"} & about.keys()
     assert (about["Belopp"], about["Verifiering"], about["Ordning"]) == (AMOUNT, VERIFIED, ORDER)
+
+
+def test_the_catalog_label_is_nowhere_in_the_report() -> None:
+    """Mutation: `INTERNAL_ONLY if report.catalog else "Ingen"` -> `report.catalog or "Ingen"` in
+    `report.build_workbook`."""
+    hidden = Hidden()
+    label = f"Påhittad katalog, timpris {hidden.number():.0f} kr/h"
+    report = _report([_item("fynda", MoneyBasis(kind="hours_gap"))], catalog=label)
+    wb = _saved(report)
+    texts = _texts(render_html(report), wb)
+    assert {where: hidden.found(text) for where, text in texts.items() if hidden.found(text)} == {}
+    assert [where for where, text in texts.items() if "Påhittad katalog" in text] == []
+    about = {r[0].value: r[1].value for r in wb["Om rapporten"].iter_rows()}
+    assert about["Katalog för intern sortering"] == "Används bara i den interna sorteringen"
+    assert about["Estims standardkatalog i intern sortering"] == "Ja"
+
+
+def test_without_a_catalog_the_about_sheet_says_there_is_none() -> None:
+    """Mutation: `INTERNAL_ONLY if report.catalog else "Ingen"` -> `INTERNAL_ONLY` in `report.build_workbook`."""
+    wb = _saved(_report(catalog=None, default_catalog=False))
+    about = {r[0].value: r[1].value for r in wb["Om rapporten"].iter_rows()}
+    assert about["Katalog för intern sortering"] == "Ingen"
+    assert about["Estims standardkatalog i intern sortering"] == "Nej"
 
 
 @pytest.mark.parametrize(
@@ -553,6 +576,36 @@ def test_the_check_summaries_are_neutral() -> None:
     assert _recipe_text(section.model_copy(update={"status": "no_recipe"})) == (
         f"FU hänvisar till X; kundens recept saknas. 1 receptrader.{extra}"
     )
+
+
+def test_the_unverified_rooms_line_is_the_same_in_the_page_and_the_workbook() -> None:
+    """Mutation: `för: {rooms}.` -> `för: {rooms}. De raderna prissätts inte.` in `checks_report._recipe_lines`."""
+    section = RecipeSection(status="compared", recipe_source="entered by customer", rooms_unverified=["kök", "sovrum"])
+    report = _report(checks=ChecksReport(recipe=section))
+    line = "Antal rum per lägenhet inte styrkt med citat för: kök, sovrum."
+    assert f"<p>{line}</p>" in render_html(report)
+    assert line in [row[0].value for row in _saved(report)["Uttag per rumstyp"].iter_rows()]
+
+
+# Text that starts with "=" stays text.
+
+FORMULA = "=1+1"
+
+
+def test_flag_text_that_starts_with_an_equals_sign_stays_text() -> None:
+    """Mutation: `cell.data_type = "s"` removed from `report._put`."""
+    flag = _flag(MoneyBasis(kind="hours_gap"), FORMULA)
+    wb = _saved(_report([_item("fynda", flag.money_basis, flag=flag)]))
+    for sheet in ("Flaggor", "Alla flaggor"):
+        cell = wb[sheet].cell(row=2, column=column_keys(wb, sheet)["claim"])
+        assert (cell.value, cell.data_type) == (FORMULA, "s"), sheet
+
+
+def test_check_text_that_starts_with_an_equals_sign_stays_text() -> None:
+    """Mutation: `cell.data_type = "s"` removed from `checks_report._put`."""
+    rule = _rule("ok", 1, 2, None, 2).model_copy(update={"item": FORMULA})
+    cell = _saved(_report(checks=ChecksReport(space_rules=[rule])))["Regler per utrymme"]["A2"]
+    assert (cell.value, cell.data_type) == (FORMULA, "s")
 
 
 # The whole run: the saved amounts, the lists and their order are what they were.
