@@ -156,7 +156,7 @@ def test_kronor_prices_a_missing_post_by_catalog_id_first() -> None:
     assert gap.priced and gap.point == 10 * (0.5 * 500 + 100)
     stale = price(basis(item="Vägguttag", catalog_id="no-such-id", quantity=1), catalog(), {}, S)
     assert stale.priced and "Vägguttag" in stale.label  # an unknown id falls back to the name
-    nothing = price(basis(item="Rymdhiss", catalog_id="no-such-id"), catalog(), {}, S)
+    nothing = price(basis(item="Rymdhiss", catalog_id="no-such-id", quantity=1), catalog(), {}, S)
     assert not nothing.priced and nothing.reason == "posten finns inte i katalogen"
 
 
@@ -190,31 +190,31 @@ def _select(items: list[Item], slots: int) -> list[tuple[Item, str]]:
 
 
 def test_the_verifier_reserves_slots_for_unpriced_flags_without_calling_more_often() -> None:
-    assert S.verifier_unpriced_slots == 7 and (S.verifier_top_n, S.verifier_sampled) == (25, 3)
+    assert S.verifier_unpriced_slots == 10 and (S.verifier_top_n, S.verifier_sampled) == (25, 3)
     items = _pool(priced=40, unpriced=12)
-    chosen = _select(items, 7)
+    chosen = _select(items, S.verifier_unpriced_slots)
     assert len(chosen) == 25 + 3
     top = [i for i, how in chosen if how == "verified"]
     unpriced_top = [i.flag.claim_type for i in top if not i.kronor.priced]
-    assert len(top) == 25 and len(unpriced_top) == 7
+    assert len(top) == 25 and len(unpriced_top) == 10
     assert unpriced_top[0] == "u03"  # the queue's order: contractual exposure first
-    assert sum(1 for i in top if i.kronor.priced) == 18  # the rest by kronor, as before
+    assert sum(1 for i in top if i.kronor.priced) == 15  # the rest by kronor, as before
     assert len({i.fingerprint for i, _ in chosen}) == 28  # nothing verified twice
 
 
 def test_slots_the_unpriced_flags_cant_fill_go_back_to_the_priced_side() -> None:
-    chosen = _select(_pool(priced=40, unpriced=2), 7)
+    chosen = _select(_pool(priced=40, unpriced=2), S.verifier_unpriced_slots)
     top = [i for i, how in chosen if how == "verified"]
     assert len(chosen) == 28 and len(top) == 25
     assert sum(1 for i in top if not i.kronor.priced) == 2 and sum(1 for i in top if i.kronor.priced) == 23
-    none = _select(_pool(priced=40, unpriced=0), 7)
+    none = _select(_pool(priced=40, unpriced=0), S.verifier_unpriced_slots)
     assert sum(1 for i, how in none if how == "verified") == 25
 
 
 def test_the_total_never_exceeds_top_n_plus_sampled() -> None:
     for priced in (0, 3, 25, 60):
         for unpriced in (0, 5, 30):
-            for slots in (0, 7, 25, 40):
+            for slots in (0, 10, 25, 40):
                 items = _pool(priced, unpriced)
                 chosen = _select(items, slots)
                 assert len(chosen) == min(len(items), 28), (priced, unpriced, slots)
@@ -258,7 +258,7 @@ def test_the_any_word_fallback_tokenizes_like_the_catalog_and_skips_short_words(
 def test_an_id_naming_an_unpriced_item_lets_the_name_price_the_flag() -> None:
     k = price(basis(item="Vägguttag", catalog_id="i5", quantity=2), catalog(), {}, S)  # i5 has no figures
     assert k.priced and k.point == 2 * (0.5 * 500 + 100) and "Vägguttag" in k.label
-    alone = price(basis(item="Avgift utan pris", catalog_id="i5"), catalog(), {}, S)
+    alone = price(basis(item="Avgift utan pris", catalog_id="i5", quantity=1), catalog(), {}, S)
     assert not alone.priced and alone.reason == "katalogposten saknar pris, eller katalogen saknar timpris"
 
 

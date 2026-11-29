@@ -47,7 +47,9 @@ effort = "medium"
 [verifier]
 # Of the top_n verified flags, up to this many go to unpriced flags, in the order of "Krav utan prisuppgift"; the
 # rest go by provisional kronor, and slots the unpriced flags can't fill go back. The total doesn't change.
-unpriced_slots = 7
+# Equal to max_unpriced_shown, so the rest of top_n equals max_shown. A refuted flag makes room in the report for one
+# that may not have been verified.
+unpriced_slots = 10
 max_usd = 0.40
 max_tokens = 12000
 effort = "high"

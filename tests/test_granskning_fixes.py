@@ -90,7 +90,8 @@ def test_same_fingerprint_flags_from_two_lenses_keep_both_claims_and_bases() -> 
     cite = [("aaa111-000004", "Byggström tillhandahålls av beställaren")]
     unpriced = basis(kind="contract_formula", formula="vite_per_week")
     a = flag("contract", "Byggström: avtalsrisk.", cites=cite, money_basis=unpriced)
-    b = flag("generic_scope", "Byggström saknas i kalkylen.", cites=cite, money_basis=basis(item="Byggström per etapp"))
+    priced_basis = basis(item="Byggström per etapp", quantity=1)
+    b = flag("generic_scope", "Byggström saknas i kalkylen.", cites=cite, money_basis=priced_basis)
     (item,) = items_from_results([lens_result("contract", [a]), lens_result("generic_scope", [b], generic=True)])
     assert item.flag.claim == "Byggström: avtalsrisk. / Byggström saknas i kalkylen."
     assert item.source_flags == [a, b] and item.lenses == ["contract", "generic_scope"]
@@ -180,7 +181,7 @@ def test_kronor_basis_is_always_the_money_basis_and_the_label_is_its_own_field()
     dumped = json.loads(priced.model_dump_json())
     assert dumped["basis"]["kind"] == "hours_gap" and isinstance(dumped["label"], str)
     cite = [("aaa111-000004", "Byggström tillhandahålls av beställaren")]
-    second = basis(item="Byggström per etapp")
+    second = basis(item="Byggström per etapp", quantity=1)
     a = flag("contract", "Byggström.", cites=cite, money_basis=basis(kind="contract_formula", formula="vite_per_week"))
     b = flag("generic_scope", "Byggström saknas.", cites=cite, money_basis=second)
     (item,) = items_from_results([lens_result("contract", [a]), lens_result("generic_scope", [b], generic=True)])
