@@ -98,9 +98,9 @@ def _zero_text(rows: Sequence[ZeroRow]) -> str:
 def _space_text(rules: Sequence[SpaceRule]) -> str:
     short = sum(1 for r in rules if r.status in ("gap", "no_post"))
     unknown = sum(1 for r in rules if r.status == "unknown")
-    text = f"{len(rules)} regler per utrymme hittade; {short} där kalkylen har för lite eller saknar post."
+    text = f"{len(rules)} regler per utrymme hittade; {short} att jämföra med kalkylen."
     if unknown:
-        text += f" {unknown} där kalkylposten inte anger något antal; de prissätts inte."
+        text += f" {unknown} där kalkylposten inte anger något antal."
     return text
 
 
@@ -118,14 +118,14 @@ def _recipe_text(section: RecipeSection) -> str:
     extra = ""
     unmapped = sum(1 for r in section.rows if r.unmapped)
     if unmapped:
-        extra += f" {unmapped} receptrader har ingen kalkylpost kopplad (ej kopplad, ej prissatt)."
+        extra += f" {unmapped} receptrader kopplades inte till någon kalkylpost."
     if section.rooms_unverified:
-        extra += f" Antal rum per lägenhet inte styrkt för: {', '.join(section.rooms_unverified)} (ej prissatt)."
+        extra += f" Antal rum per lägenhet inte styrkt för: {', '.join(section.rooms_unverified)}."
     if section.status == "no_recipe":
         ref = section.reference or "en standard"
         return f"FU hänvisar till {ref}; kundens recept saknas. {rows} receptrader.{extra}"
     short = sum(1 for r in section.rows if r.gap_per_room)
-    return f"Jämfört med kundens recept ({section.recipe_source}): {rows} receptrader, {short} under receptet.{extra}"
+    return f"Jämfört med kundens recept ({section.recipe_source}): {rows} receptrader, {short} att kontrollera.{extra}"
 
 
 class ChecksResult:

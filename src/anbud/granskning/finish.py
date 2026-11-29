@@ -95,6 +95,7 @@ def finish(
         max_shown=settings.max_shown,
         max_unpriced_shown=settings.max_unpriced_shown,
         cost_usd=cost_usd,
+        calc_posts=calc_posts,
     )
     if checks is not None:
         report = report.model_copy(update={"checks": checks})

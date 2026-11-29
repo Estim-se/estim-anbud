@@ -6,6 +6,9 @@ repo.
 - XLSX: Swedish labels. Strings are always stored as text, never formulas. Columns are `Column`s with a stable `key`;
   a hidden sheet `_nycklar` maps each sheet's columns to their keys, so label import can find columns by key. Blind
   review passes its own `columns` (leaving out verdict and score) and `extra_columns` for the reviewer to fill in.
+- No amounts: what an amount was computed from isn't checked, so no kronor, score, price basis or catalog is shown for
+  a finding, and no count a focused check calculated (`heading`). Every finding says `AMOUNT_HIDDEN` and asks one fixed
+  question instead (`amount_question`). The amounts are still saved, and still decide the lists and their order.
 """
 
 from __future__ import annotations
@@ -15,6 +18,7 @@ import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +32,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from anbud.granskning.catalog import Catalog
 from anbud.granskning.checks import ChecksReport
 from anbud.granskning.checks_report import add_check_sheets, checks_coverage_html, checks_html
+from anbud.granskning.contracts import CalcPost
 from anbud.granskning.corpus import Corpus
 from anbud.granskning.items import Item
 from anbud.granskning.rank import Ranked, TenderCoverage, document_names
@@ -36,7 +41,22 @@ from anbud.paths import dev_tender_dir, repo_root
 
 RUN_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
 
-VERDICTS = {"confirmed": "Bekräftad", "partly": "Delvis", "refuted": "Motbevisad"}
+AMOUNT_HIDDEN = "Belopp visas inte: underlaget för mängd, timmar eller villkor är inte kontrollerat."
+VERDICT_SCOPE = "Verifieringen gäller fyndet, inte mängd, timmar eller belopp."
+ORDER_NOTE = "Ordningen i den första listan bygger på en intern uppskattning som inte visas."
+OUTSIDE = "Utanför listorna efter intern uppskattning; storleken är inte bedömd"
+INTERNAL_ONLY = "Används bara i den interna sorteringen"
+QUESTIONS = {
+    "missing_post": "Finns arbetet redan i kalkylen? Om inte, vilken mängd eller hur många timmar behövs?",
+    "quantity_gap": "Vilken total mängd behövs?",
+    "hours_gap": "Hur många timmar behövs totalt?",
+    "contract_formula": "Vilka villkor och antaganden ska kostnaden räknas på?",
+}
+SPACE_HEADING = "Regel per utrymme{of}: jämför antalet med kalkylen."
+OUTLET_HEADING = "Uttag per rumstyp{of}: jämför antalet per rum med kalkylen. Se tabellen Uttag per rumstyp."
+NO_RECIPE_HEADING = "Uttag per rumstyp: jämför kalkylen med kundens recept för hand."
+
+VERDICTS = {"confirmed": "Fyndet bekräftat", "partly": "Fyndet delvis bekräftat", "refuted": "Fyndet motbevisat"}
 VERIFICATION = {
     "verified": "Verifierad",
     "sample": "Stickprov under gränsen",
@@ -46,13 +66,13 @@ VERIFICATION = {
 }
 PLACEMENTS = {
     "shown": "Visas",
-    "shown_unpriced": "Visas, utan prisuppgift",
+    "shown_unpriced": "Visas, utan intern uppskattning",
     "generic": "Generisk",
-    "minor": "Mindre (under väsentlighetsgränsen)",
+    "minor": OUTSIDE,
     "refuted": "Motbevisad av verifieringen",
     "covered": "Täcks redan av kalkylen",
     "capped": "Utanför taket för sin lista",
-    "zero": "Noll i poäng",
+    "zero": OUTSIDE,
 }
 STATUSES = {
     "submitted": "Klar",
@@ -85,6 +105,9 @@ class Report(_Model):
     cost_usd: float | None = None
     stop: str | None = Field(default=None, description="The run's hard stop: its size tier and the prefix it came from")
     checks: ChecksReport | None = Field(default=None, description="Zero rows, per-space rules, outlets per room type")
+    calc_posts: dict[str, CalcPost] = Field(
+        default_factory=dict, description="The calc's rows by id, for the questions; never saved in items or prices"
+    )
 
 
 OTHER_DISCIPLINE = "Ej lästa (annan disciplin)"
@@ -138,6 +161,7 @@ def build_report(
     max_unpriced_shown: int = 10,
     cost_usd: float | None = None,
     created_at: datetime | None = None,
+    calc_posts: Sequence[CalcPost] = (),
 ) -> Report:
     names = document_names(corpus)
     sources = {}
@@ -162,23 +186,53 @@ def build_report(
         coverage=coverage,
         sources=sources,
         cost_usd=cost_usd,
+        calc_posts={p.id: p for p in calc_posts},
     )
 
 
 # ---------------------------------------------------------------- shared text
 
 
-def sek(value: float | None) -> str:
-    if value is None:
+def heading(item: Item) -> str:
+    """The finding's claim. A per-space or outlet check writes the counts it calculated into its claim, so those get
+    a fixed heading, with the item's name if it has one without a number in it."""
+    check, _, rest = (item.flag.check_key or "").partition(":")
+    name = " ".join((item.flag.money_basis.item or "").split())
+    if any(ch.isnumeric() for ch in name):
+        name = ""
+    if check == "check_space_rules":
+        return SPACE_HEADING.format(of=f" för «{name}»" if name else "")
+    if check == "check_outlet_recipe":
+        return NO_RECIPE_HEADING if rest == "no_recipe" else OUTLET_HEADING.format(of=f", «{name}»" if name else "")
+    return item.flag.claim
+
+
+def _number(value: float) -> str:
+    """The calc's own number as it is: never rounded, never with an exponent."""
+    return f"{Decimal(str(value)):f}".removesuffix(".0")
+
+
+def amount_question(item: Item, report: Report) -> str:
+    """What to find out before the finding can have an amount; empty when it's refuted or the calc covers it.
+
+    Only the finding's own money basis picks the question, never the basis that was priced. A gap names the calc row
+    the finding points at, with the row's own value when it has one."""
+    if item.verdict and (item.verdict.verdict == "refuted" or item.verdict.covered_by_calc):
         return ""
-    return f"{round(value):,}".replace(",", " ") + " kr"
-
-
-def kronor_text(item: Item) -> str:
-    k = item.kronor
-    if k is None or not k.priced:
-        return "Ej prissatt" + (f" ({k.reason})" if k and k.reason else "")
-    return f"{sek(k.low)} – {sek(k.high)}" if k.low != k.high else sek(k.point)
+    basis = item.flag.money_basis
+    question = QUESTIONS[basis.kind]
+    post = report.calc_posts.get(basis.post_ref or "")
+    if post is None or basis.kind not in ("quantity_gap", "hours_gap"):
+        return question
+    own = [f"blad {post.sheet}"] if post.sheet else []
+    if post.row is not None:
+        own.append(f"rad {post.row}")
+    quantity = basis.kind == "quantity_gap"
+    value = post.quantity if quantity else post.hours
+    if value is not None:
+        unit = f" {post.unit}" if quantity and post.unit else ""
+        own.append(f"{'mängd' if quantity else 'timmar'} {_number(value)}{unit}")
+    return f"{question} Kalkylens egna uppgifter: {', '.join(own)}." if own else question
 
 
 def not_refuted(report: Report) -> list[Item]:
@@ -228,16 +282,14 @@ def _flag_html(n: int, item: Item, report: Report) -> str:
     tags = [verdict_text(item), ", ".join(item.lenses), f.claim_type]
     if f.contractual_exposure:
         tags.append("Avtalsrisk")
-    if item.kronor and item.kronor.default_catalog:
-        tags.append("Estims standardkatalog")
     out = [
         '<div class="flag">',
-        f"<h3>{n}. {_e(f.claim)}</h3>",
+        f"<h3>{n}. {_e(heading(item))}</h3>",
         "<div>" + "".join(f'<span class="tag">{_e(t)}</span>' for t in tags) + "</div>",
-        f"<p><strong>{_e(kronor_text(item))}</strong>"
-        + (f' <span class="muted">{_e(item.kronor.label)}</span>' if item.kronor and item.kronor.priced else "")
-        + "</p>",
+        f'<p class="muted">{AMOUNT_HIDDEN}</p>',
     ]
+    if question := amount_question(item, report):
+        out.append(f"<p><strong>{_e(question)}</strong></p>")
     for c in f.citations:
         out.append(f'<div class="muted">{_e(report.sources.get(c.block_id, c.block_id))} · {_e(c.block_id)}</div>')
         out.append(f"<blockquote>{_e(c.quote)}</blockquote>")
@@ -270,20 +322,17 @@ def render_html(report: Report) -> str:
     ]
     if report.stop:
         parts.append(f'<p class="meta">{STOP}: {_e(report.stop)}.</p>')
-    if report.catalog:
-        note = " Priserna är Estims standardvärden, inte företagets egna." if report.default_catalog else ""
-        parts.append(f'<p class="meta">Kronor beräknade med {_e(report.catalog)}.{_e(note)}</p>')
+    parts.append(f"<p>{VERDICT_SCOPE}</p>")
     parts.append(
-        f'<p class="meta">Högst {report.max_shown} prissatta flaggor och {report.max_unpriced_shown} krav utan '
-        f"prisuppgift visas. Under {_e(sek(report.materiality_sek))} räknas en flagga som mindre, om den inte har en "
-        "avtalsrisk.</p>"
+        f'<p class="meta">Högst {report.max_shown} fynd ordnade efter intern uppskattning och '
+        f"{report.max_unpriced_shown} fynd utan intern uppskattning visas. {ORDER_NOTE}</p>"
     )
-    parts.append(f"<h2>Flaggor ({len(report.shown)})</h2>")
+    parts.append(f"<h2>Fynd ordnade efter intern uppskattning ({len(report.shown)})</h2>")
     parts += [_flag_html(n, item, report) for n, item in enumerate(report.shown, 1)] or ["<p>Inga flaggor visas.</p>"]
     if report.unpriced:
-        parts.append(f"<h2>Krav utan prisuppgift ({len(report.unpriced)})</h2>")
+        parts.append(f"<h2>Fynd utan intern uppskattning ({len(report.unpriced)})</h2>")
         parts.append(
-            f'<p class="muted">Fynd som inte motbevisats men som inte kunde prissättas. Högst '
+            f'<p class="muted">Fynd som inte motbevisats och som saknar intern uppskattning. Högst '
             f"{report.max_unpriced_shown} visas, ordnade efter verifieringens utfall och sedan allvar.</p>"
         )
         parts += [_flag_html(n, item, report) for n, item in enumerate(report.unpriced, 1)]
@@ -372,12 +421,14 @@ def render_html(report: Report) -> str:
         parts.append("</div>")
     parts += checks_coverage_html(report.checks)
     if report.logged:
-        parts.append(f"<h2>Loggade, visas inte ({len(report.logged)})</h2><table>")
-        parts.append("<tr><th>Id</th><th>Varför</th><th>Påstående</th><th>Kronor</th><th>Verifiering</th></tr>")
+        parts.append(f"<h2>Loggade, visas inte ({len(report.logged)})</h2>")
+        parts.append(f'<p class="muted">{AMOUNT_HIDDEN}</p>')
+        parts.append("<table>")
+        parts.append("<tr><th>Id</th><th>Varför</th><th>Påstående</th><th>Verifiering</th></tr>")
         for item in report.logged:
             parts.append(
                 f"<tr><td>{_e(item.fingerprint[:12])}</td><td>{_e(PLACEMENTS.get(item.placement or '', ''))}</td>"
-                f"<td>{_e(item.flag.claim)}</td><td>{_e(kronor_text(item))}</td><td>{_e(verdict_text(item))}</td></tr>"
+                f"<td>{_e(heading(item))}</td><td>{_e(verdict_text(item))}</td></tr>"
             )
         parts.append("</table>")
     parts.append("</body></html>")
@@ -392,36 +443,27 @@ class Column:
     key: str
     label: str
     width: int = 14
-    value: Callable[[Item, Report], Any] | None = None  # None: left empty, for a reviewer to fill in
+    value: Callable[[Item, Report], Any] | None = None  # None: left empty (a hidden amount, or a reviewer's to fill in)
 
 
 def _quotes(item: Item, report: Report) -> str:
     return "\n".join(f"[{report.sources.get(c.block_id, c.block_id)}] {c.quote}" for c in item.flag.citations)
 
 
-def _basis(item: Item) -> str:
-    k = item.kronor
-    if k is None:
-        return ""
-    return k.label if k.priced else (k.reason or "")
-
-
 FLAG_COLUMNS: tuple[Column, ...] = (
     Column("fingerprint", "Fingeravtryck", 18, lambda i, r: i.fingerprint),
     Column("lenses", "Lins", 14, lambda i, r: ", ".join(i.lenses)),
     Column("claim_type", "Typ", 16, lambda i, r: i.flag.claim_type),
-    Column("claim", "Påstående", 60, lambda i, r: i.flag.claim),
+    Column("claim", "Påstående", 60, lambda i, r: heading(i)),
     Column("citations", "Citat och källa", 70, _quotes),
     Column("absence", "Saknas i underlaget", 10, lambda i, r: _yes(i.flag.absence)),
     Column("reference_rule", "Mätt mot", 30, lambda i, r: i.flag.reference_rule or ""),
-    Column("kronor_low", "Kronor låg", 12, lambda i, r: i.kronor.low if i.kronor and i.kronor.priced else None),
-    Column("kronor_high", "Kronor hög", 12, lambda i, r: i.kronor.high if i.kronor and i.kronor.priced else None),
-    Column("kronor_basis", "Prisgrund", 40, lambda i, r: _basis(i)),
-    Column(
-        "default_catalog", "Estims standardkatalog", 10, lambda i, r: _yes(bool(i.kronor and i.kronor.default_catalog))
-    ),
+    Column("kronor_low", "Kronor låg", 12),
+    Column("kronor_high", "Kronor hög", 12),
+    Column("kronor_basis", "Prisgrund", 40),
+    Column("default_catalog", "Estims standardkatalog", 10),
     Column("contractual_exposure", "Avtalsrisk", 10, lambda i, r: _yes(i.flag.contractual_exposure)),
-    Column("minor", "Mindre", 10, lambda i, r: _yes(i.minor)),
+    Column("minor", "Mindre", 10),
     Column("verification", "Verifiering", 18, lambda i, r: VERIFICATION[i.verification]),
     Column("verdict", "Utlåtande", 14, lambda i, r: VERDICTS[i.verdict.verdict] if i.verdict else ""),
     Column(
@@ -432,8 +474,9 @@ FLAG_COLUMNS: tuple[Column, ...] = (
     ),
     Column("calc_post", "Kalkylpost", 16, lambda i, r: (i.verdict.calc_post or "") if i.verdict else ""),
     Column("would_be_wrong_if", "Fel om", 40, lambda i, r: i.verdict.would_be_wrong_if if i.verdict else ""),
-    Column("score", "Poäng", 12, lambda i, r: round(i.score)),
+    Column("score", "Poäng", 12),
     Column("placement", "Placering", 18, lambda i, r: PLACEMENTS.get(i.placement or "", "")),
+    Column("amount_question", "Fråga om mängd, timmar eller villkor", 50, amount_question),
 )
 
 COVERAGE_COLUMNS: tuple[tuple[str, str, int], ...] = (
@@ -520,9 +563,12 @@ def build_workbook(
         ("Företag", report.company_id),
         ("Körning", report.run_id),
         ("Skapad (UTC)", report.created_at.strftime("%Y-%m-%d %H:%M")),
-        ("Katalog", report.catalog or "Ingen"),
-        ("Estims standardkatalog", _yes(report.default_catalog)),
-        ("Väsentlighetsgräns", sek(report.materiality_sek)),
+        ("Belopp", AMOUNT_HIDDEN),
+        ("Verifiering", VERDICT_SCOPE),
+        ("Ordning", ORDER_NOTE),
+        ("Katalog för intern sortering", INTERNAL_ONLY if report.catalog else "Ingen"),
+        ("Estims standardkatalog i intern sortering", _yes(report.default_catalog)),
+        ("Väsentlighetsgräns", INTERNAL_ONLY),
         ("Dokument i underlaget", report.coverage.documents),
         (OTHER_DISCIPLINE, report.coverage.other_discipline or "0 sidor, 0 dokument"),
         (SEARCH_ONLY, len(report.coverage.search_only_documents)),
