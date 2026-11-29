@@ -97,6 +97,17 @@ def _frozen(company_id: str, tender_id: str, where: _Where, root: Path | None) -
         raise AnswerError(f"the freeze ledger is unusable: {exc}") from None
 
 
+def _in_flight(company_id: str, tender_id: str, where: _Where, root: Path | None) -> bool:
+    """An attempt of the tender started and not frozen while an exam pass holds the lock: its run may still freeze.
+    With no pass running, that run died; its pair is no prediction already, and answers cost it nothing."""
+    try:
+        return freeze.open_attempts(company_id, tender_id, where.sealed, root) > 0 and freeze.exam_in_flight(
+            company_id, root
+        )
+    except freeze.FreezeError as exc:
+        raise AnswerError(f"the freeze ledger is unusable: {exc}") from None
+
+
 def _check_store(folder: Path, root: Path | None) -> None:
     """No symlink anywhere from the data root down to the store's files: a redirected store could leak answers."""
     base = (root or paths.data_root()).expanduser()
@@ -213,6 +224,11 @@ def add(
     where = _locate(company_id, tender_id, root)
     if not _frozen(company_id, tender_id, where, root):
         raise AnswerError("no frozen prediction for this tender; freeze a run before adding answers")
+    if _in_flight(company_id, tender_id, where, root):
+        raise AnswerError(
+            "an exam attempt of this tender is in flight (started, not yet frozen): answers added now would be its "
+            "cut-off, and the run frozen after them no prediction. Add them once the exam pass has ended"
+        )
     sources = _validate([Path(f) for f in files], root)
     stamp = (now or datetime.now(UTC)).astimezone(UTC).isoformat(timespec="seconds")
     files_dir = where.folder / FILES
