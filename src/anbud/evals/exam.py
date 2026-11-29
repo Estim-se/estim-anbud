@@ -49,18 +49,21 @@ figures are printed once, by the invocation that completes the exam, as one tota
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
 import re
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
+import threading
 import tomllib
 from collections import Counter
-from collections.abc import Callable
-from dataclasses import asdict, dataclass, field
+from collections.abc import Callable, Iterator
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -75,7 +78,7 @@ from anbud.granskning.command import (
     MODEL_UNREACHABLE,  # no lens or extraction call answered: `anbud run`, `anbud kalkyl`
 )
 from anbud.stops import ESTIMATE, Stop, granskning_stop, granskning_tiers, kalkyl_stop, kalkyl_tiers, top
-from anbud.store import private_dirs
+from anbud.store import private_dirs, request_stop
 
 KINDS = {"heldout": sh.HELDOUT, "prospective": sh.PROSPECTIVE}
 VARIANTS = ("granskning", "kalkyl")
@@ -412,6 +415,74 @@ def _breaks(one: EngineRun) -> str | None:
     return f"the API refused a run's calls ({', '.join(kinds)})" if kinds else None
 
 
+class _Termination:
+    """A SIGTERM during a paid exam (`run_both`): nothing more is launched, and the run in flight halts before its next
+    model call, as its own stop marker asks, so it ends as a limit would end it and is frozen as it ended. The old
+    engine's run is ended the same way (`_baseline_stop`). A second SIGTERM ends a Granskning or Kalkyl process at
+    once: what it spent is then counted at its hard stop."""
+
+    def __init__(self) -> None:
+        self.count = 0
+        self.run: tuple[str, str, Path] | None = None  # (company, run id, variant root) of the run in flight
+        self.children: set[subprocess.Popen[str]] = set()
+
+    @property
+    def requested(self) -> bool:
+        return self.count > 0
+
+    def handle(self, signum: int = signal.SIGTERM, frame: object = None) -> None:
+        self.count += 1
+        if self.run is not None:
+            company_id, run_id, vroot = self.run
+            with contextlib.suppress(Exception):  # a handler never raises: the run's own end is recorded as it is
+                request_stop(company_id, run_id, root=vroot)
+        if self.count > 1:
+            for child in list(self.children):
+                with contextlib.suppress(OSError):
+                    child.terminate()
+
+
+_TERM = _Termination()
+
+
+@contextlib.contextmanager
+def _terminable() -> Iterator[None]:
+    """SIGTERM handled as `_Termination` says, for the paid exam's length; the handler before is put back after."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    _TERM.count, _TERM.run = 0, None
+    before = signal.signal(signal.SIGTERM, _TERM.handle)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, before)
+        _TERM.count, _TERM.run = 0, None
+
+
+def _baseline_stop() -> bool:
+    """The old engine's run stops at the data root's STOP marker or a SIGTERM to the exam."""
+    return (paths.data_root() / "STOP").exists() or _TERM.requested
+
+
+STOPPED_BY_SIGNAL = "the exam was asked to stop (SIGTERM)"
+
+
+def _child(command: list[str], env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    """A child process run to its end, kept where a second SIGTERM can end it (`_Termination`)."""
+    proc = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    _TERM.children.add(proc)
+    try:
+        stdout, stderr = proc.communicate()
+    except BaseException:
+        proc.kill()
+        proc.wait()
+        raise
+    finally:
+        _TERM.children.discard(proc)
+    return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
+
+
 def _stop(why: str) -> ExamError:
     """Why the exam stops before its next run: no figure, no tender, engine or split. What ran stays on record as it
     ended, a pair with an attempt is never run again, and the pairs not started are still owed: the same command, once
@@ -584,7 +655,7 @@ class Engines:
         private_dirs(self.logs)
         log = self.logs / log_name
         command = [sys.executable, "-c", "import sys; from anbud.cli import main; sys.exit(main())", *args]
-        proc = subprocess.run(command, env=env, capture_output=True, text=True, check=False)
+        proc = _child(command, env)
         intake._write_private(log, proc.stdout + "\n--- stderr ---\n" + proc.stderr)
         return proc
 
@@ -764,7 +835,7 @@ class Engines:
                 dry_run=dry_run,
                 api_key=lambda: keychain_key(account=load_config().workspace),
                 manifest=manifest,
-                stop_requested=lambda: (paths.data_root() / "STOP").exists(),
+                stop_requested=_baseline_stop,
                 settings=settings,
             )
         except baseline.BaselineError:
@@ -1197,99 +1268,129 @@ def run_exam(
     runs: list[EngineRun] = []
     done: set[tuple[str, str, str]] = set()  # pairs with an attempt on record, or nothing to run (prefix budget)
     todos: dict[str, list[tuple[str, str]]] = {}
-    for t in ready:
-        roots = {v: variant_root(company_id, kind, v, root) for v in VARIANTS}
-        todo: list[tuple[str, str]] = [(e, e) for e in ("granskning", "kalkyl") if e in engines]
-        todo += [("baseline", v) for v in plans[t]]
-        todos[t] = todo
-        for engine, variant in todo:
-            if (f"{company_id}/{t}", engine, variant) in attempts:
+    try:
+        for t in ready:
+            roots = {v: variant_root(company_id, kind, v, root) for v in VARIANTS}
+            todo: list[tuple[str, str]] = [(e, e) for e in ("granskning", "kalkyl") if e in engines]
+            todo += [("baseline", v) for v in plans[t]]
+            todos[t] = todo
+            for engine, variant in todo:
+                if (f"{company_id}/{t}", engine, variant) in attempts:
+                    done.add((t, engine, variant))
+                    report.runs_attempted_before += 1  # never run again, whatever its first attempt came to
+                    continue
+                if engine == "granskning" and t in prefix_stopped:
+                    report.runs_prefix_stop += 1  # it would stop before any call: nothing to run, nothing to freeze
+                    done.add((t, engine, variant))
+                    continue
+                cap = caps.get((t, engine), stops[engine])
+                if report.spent_before_usd + report.spent_usd + cap > budget_usd:
+                    report.runs_skipped_budget += 1
+                    continue
+                run_id = f"exam-{kind}-{t}-{engine}{'-' + variant if engine == 'baseline' else ''}-{stamp}"
+                fields = {"kind": kind, "engine": engine, "variant": variant, "input": VARIANT_LABELS[variant]}
+                if _TERM.requested:  # a SIGTERM: nothing more is launched
+                    raise _stop(STOPPED_BY_SIGNAL)
+                # The gate: an attempt is never run again, so a run sent into a broken environment (a dirty or moved
+                # checkout, no key, a refused key, the API out of reach) loses its pair for good. Each is checked at $0
+                # before its started line is written.
+                if (broken := runner.gate(launch_sha)) is not None:
+                    raise _stop(broken)
+                if engine == "baseline" and (broken := runner.baseline_ready(roots[variant])) is not None:
+                    raise _stop(broken)
+                try:
+                    freeze.start_run(company_id, run_id, tender_id=t, exam={**fields, "cap_usd": cap}, root=root)
+                except freeze.FreezeError as exc:
+                    raise ExamError(f"a run couldn't be put on record, so it wasn't started: {exc}") from None
+                except OSError as exc:  # the disk, say: nothing was launched, and no later run could be put on record
+                    raise _stop(
+                        f"a run couldn't be put on record ({type(exc).__name__}), so it wasn't started"
+                    ) from None
                 done.add((t, engine, variant))
-                report.runs_attempted_before += 1  # never run again, whatever its first attempt came to
-                continue
-            if engine == "granskning" and t in prefix_stopped:
-                report.runs_prefix_stop += 1  # it would stop before any call: nothing to run, nothing to freeze
-                done.add((t, engine, variant))
-                continue
-            cap = caps.get((t, engine), stops[engine])
-            if report.spent_before_usd + report.spent_usd + cap > budget_usd:
-                report.runs_skipped_budget += 1
-                continue
-            run_id = f"exam-{kind}-{t}-{engine}{'-' + variant if engine == 'baseline' else ''}-{stamp}"
-            fields = {"kind": kind, "engine": engine, "variant": variant, "input": VARIANT_LABELS[variant]}
-            # The gate: an attempt is never run again, so a run sent into a broken environment (a dirty or moved
-            # checkout, no key, a refused key, the API out of reach) loses its pair for good. Each is checked at $0
-            # before its started line is written.
-            if (broken := runner.gate(launch_sha)) is not None:
-                raise _stop(broken)
-            if engine == "baseline" and (broken := runner.baseline_ready(roots[variant])) is not None:
-                raise _stop(broken)
-            try:
-                freeze.start_run(company_id, run_id, tender_id=t, exam={**fields, "cap_usd": cap}, root=root)
-            except freeze.FreezeError as exc:
-                raise ExamError(f"a run couldn't be put on record, so it wasn't started: {exc}") from None
-            done.add((t, engine, variant))
-            if engine == "granskning":
-                one = runner.granskning(roots[variant], company_id, t, run_id)
-            elif engine == "kalkyl":
-                one = runner.kalkyl(roots[variant], company_id, t, run_id)
-            else:
-                one = runner.baseline(
-                    roots[variant], company_id, t, variant, run_id, exam / "baseline" / t / run_id, dry_run=False
+                _TERM.run = (company_id, run_id, roots[variant]) if engine != "baseline" else None
+                try:
+                    if engine == "granskning":
+                        one = runner.granskning(roots[variant], company_id, t, run_id)
+                    elif engine == "kalkyl":
+                        one = runner.kalkyl(roots[variant], company_id, t, run_id)
+                    else:
+                        one = runner.baseline(
+                            roots[variant],
+                            company_id,
+                            t,
+                            variant,
+                            run_id,
+                            exam / "baseline" / t / run_id,
+                            dry_run=False,
+                        )
+                finally:
+                    _TERM.run = None
+                if _TERM.count > 1 and not one.ok:  # its process was ended: what it last said it spent may be short
+                    one = replace(one, cost_usd=None, halted=True)
+                elif _TERM.requested and not one.ok:  # it halted on its stop marker, or the old engine on the stop
+                    one = replace(one, halted=True)
+                charged = (
+                    cap if one.cost_usd is None else one.cost_usd
+                )  # the most it may have spent, when it didn't say
+                report.spent_usd += charged
+                status = one.status
+                bucket = {freeze.FINISHED: report.runs_ok, freeze.HALTED: report.runs_halted}.get(
+                    status, report.runs_failed
                 )
-            charged = cap if one.cost_usd is None else one.cost_usd  # the most it may have spent, when it didn't say
-            report.spent_usd += charged
-            status = one.status
-            bucket = {freeze.FINISHED: report.runs_ok, freeze.HALTED: report.runs_halted}.get(
-                status, report.runs_failed
-            )
-            bucket[engine] = bucket.get(engine, 0) + 1
-            if status == freeze.FINISHED and one.degraded:
-                report.runs_degraded[engine] = report.runs_degraded.get(engine, 0) + 1
-            runs.append(one)
-            # The breaker: a cause the gate can't see (a credit balance that can't pay, say) fails the next run too.
-            breaks = _breaks(one)
-            if one.outputs_dir is None or one.record_dir is None:
-                report.not_frozen += 1  # it left nothing to freeze
-                if breaks:
-                    raise _stop(breaks)
-                continue
-            if one.ok:
-                report.runs_after_deadline += after[t]
-            extra = {
-                "exam": {
-                    **fields,
-                    "exit_code": one.exit_code,  # 7: finished, but the engine's own freeze failed
-                    "after_deadline": after[t],
-                    "settings": one.settings,
-                    "plan": report.plan,
-                    "charged_usd": round(charged, 4),
-                    **({"degraded": less} if (less := degraded_summary(one.budget, one.lost)) else {}),
+                bucket[engine] = bucket.get(engine, 0) + 1
+                if status == freeze.FINISHED and one.degraded:
+                    report.runs_degraded[engine] = report.runs_degraded.get(engine, 0) + 1
+                runs.append(one)
+                # The breaker: a cause the gate can't see (a credit balance that can't pay, say) fails the next run too.
+                breaks = _breaks(one)
+                if one.outputs_dir is None or one.record_dir is None:
+                    report.not_frozen += 1  # it left nothing to freeze
+                    if breaks:
+                        raise _stop(breaks)
+                    continue
+                if one.ok:
+                    report.runs_after_deadline += after[t]
+                extra = {
+                    "exam": {
+                        **fields,
+                        "exit_code": one.exit_code,  # 7: finished, but the engine's own freeze failed
+                        "after_deadline": after[t],
+                        "settings": one.settings,
+                        "plan": report.plan,
+                        "charged_usd": round(charged, 4),
+                        **({"degraded": less} if (less := degraded_summary(one.budget, one.lost)) else {}),
+                    }
                 }
-            }
-            try:
-                freeze.freeze_run(
-                    company_id,
-                    run_id,
-                    outputs_dir=one.outputs_dir,
-                    run_record_dir=one.record_dir,
-                    tender_id=t,
-                    sealed=True,
-                    input_dir=paths.dev_tender_dir(company_id, t, roots[variant]),
-                    extra=extra,
-                    root=root,
-                    status=status,
-                    required=one.required,
-                )
-                report.frozen += 1
-                report.frozen_by_status[status] = report.frozen_by_status.get(status, 0) + 1
-            except freeze.FreezeError:
-                report.not_frozen += 1
-                if one.ok:  # a finished run that isn't frozen can't be scored
-                    bucket[engine] -= 1
-                    report.runs_failed[engine] = report.runs_failed.get(engine, 0) + 1
-            if breaks:  # after its freeze: the run is on record as it ended
-                raise _stop(breaks)
+                try:
+                    freeze.freeze_run(
+                        company_id,
+                        run_id,
+                        outputs_dir=one.outputs_dir,
+                        run_record_dir=one.record_dir,
+                        tender_id=t,
+                        sealed=True,
+                        input_dir=paths.dev_tender_dir(company_id, t, roots[variant]),
+                        extra=extra,
+                        root=root,
+                        status=status,
+                        required=one.required,
+                    )
+                    report.frozen += 1
+                    report.frozen_by_status[status] = report.frozen_by_status.get(status, 0) + 1
+                except (freeze.FreezeError, OSError) as exc:
+                    report.not_frozen += 1
+                    if one.ok:  # a finished run that isn't frozen can't be scored
+                        bucket[engine] -= 1
+                        report.runs_failed[engine] = report.runs_failed.get(engine, 0) + 1
+                    if isinstance(exc, OSError):  # the disk, say: every later run would be lost the same way
+                        raise _stop(f"a run couldn't be frozen ({type(exc).__name__})") from None
+                if breaks:  # after its freeze: the run is on record as it ended
+                    raise _stop(breaks)
+    except ExamError:  # what ran stays on record in the sealed ledger; the pass's own record says what it got to
+        report.spent_usd = round(report.spent_usd, 2)
+        with contextlib.suppress(OSError):
+            _write_exam(exam, stamp, report, records, runs)
+        raise
     report.spent_usd = round(report.spent_usd, 2)
     report.owed = sum((t, e, v) not in done for t, todo in todos.items() for e, v in todo)
     report.owed += sum(n for stop, n in report.prep_stops.items() if stop not in KEPT_STOPS)
@@ -1724,6 +1825,27 @@ def run_both(
     An invocation that doesn't complete the exam (skipped for the budget, a prep stop a later pass retries, an engine
     left out) says only that; an interrupted one prints nothing of its runs. So no printed figure ever covers part of
     the exam, and none can be subtracted from the total."""
+    with _terminable() if paid else contextlib.nullcontext():
+        return _run_both(
+            company_id, paid=paid, budget_usd=budget_usd, engines=engines, app=app, app_ref=app_ref, runner=runner,
+            now=now, local_now=local_now, root=root, say=say,
+        )  # fmt: skip
+
+
+def _run_both(
+    company_id: str,
+    *,
+    paid: bool,
+    budget_usd: float | None,
+    engines: tuple[str, ...],
+    app: Path,
+    app_ref: str,
+    runner: Engines | None,
+    now: datetime | None,
+    local_now: datetime | None,
+    root: Path | None,
+    say: Callable[[str], None],
+) -> list[Report]:
     now = now or datetime.now(UTC)
     launch: str | None = None
     if paid:  # the gate before either split is read: a broken environment refuses with nothing written
@@ -1736,25 +1858,28 @@ def run_both(
                 app_ref = gate.pin_app()
             except baseline.BaselineError as exc:
                 raise _stop(f"the app can't be exported: {exc}") from None
-    reports = [
-        run_exam(
-            company_id,
-            kind,
-            paid=paid,
-            budget_usd=budget_usd,
-            engines=engines,
-            app=app,
-            app_ref=app_ref,
-            runner=runner,
-            now=now,
-            local_now=local_now,
-            root=root,
-            say=say,
-            say_total=False,
-            launch_sha=launch,
+    reports: list[Report] = []
+    for kind in ORDER:
+        if _TERM.requested:  # a SIGTERM during the first split: the second isn't begun
+            raise _stop(STOPPED_BY_SIGNAL)
+        reports.append(
+            run_exam(
+                company_id,
+                kind,
+                paid=paid,
+                budget_usd=budget_usd,
+                engines=engines,
+                app=app,
+                app_ref=app_ref,
+                runner=runner,
+                now=now,
+                local_now=local_now,
+                root=root,
+                say=say,
+                say_total=False,
+                launch_sha=launch,
+            )
         )
-        for kind in ORDER
-    ]
     # One total over both splits, after both: a total printed after the first split would hold the other's figures
     # from its last pass, and the difference from this one would be that split's change.
     total = combine(company_id, sh.load_ledger(paths.ledger_path(company_id, root)).status, root)
