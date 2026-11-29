@@ -110,7 +110,7 @@ def _rows(wb: Workbook, sheet: str, key: str) -> list[str]:
 def test_both_reports_show_the_unpriced_list_and_nothing_not_refuted_is_hidden() -> None:
     report = _report()
     page = render_html(report)
-    assert "Krav utan prisuppgift (4)" in page and "Bekräftat krav." in page
+    assert "Fynd utan intern uppskattning (4)" in page and "Bekräftat krav." in page
     note = "5 flaggor ryms inte i listorna ovan"  # the priced overflow only: the covered flag isn't capped
     assert note in page and "fliken Alla flaggor" in page
     assert page.index("Generiska fynd") < page.index(note)  # after both lists and the generic section
@@ -118,7 +118,7 @@ def test_both_reports_show_the_unpriced_list_and_nothing_not_refuted_is_hidden()
     assert len(_rows(wb, "Krav utan prisuppgift", "claim")) == 4
     every = dict(zip(_rows(wb, "Alla flaggor", "claim"), _rows(wb, "Alla flaggor", "placement"), strict=True))
     assert len(every) == 27 - 1 and "Motbevisat." not in every  # all 27 flags but the refuted one
-    assert every["Bekräftat krav."] == "Visas, utan prisuppgift" and every["Stor post 19."] != "Visas"
+    assert every["Bekräftat krav."] == "Visas, utan intern uppskattning" and every["Stor post 19."] != "Visas"
     assert every["Generiskt utan pris."] == "Generisk" and every["Redan i kalkylen."] == "Täcks redan av kalkylen"
 
 

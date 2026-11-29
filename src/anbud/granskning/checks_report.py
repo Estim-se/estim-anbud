@@ -3,6 +3,9 @@ and the checks' coverage. Every string is escaped (HTML) or stored as text (XLSX
 
 Wording rule for outlets per room type: the reference is the customer's recipe ("kundens recept anger N"); a standard
 is only named by the code and clause the cited FU block writes, never as the source of a number.
+
+The counts a check calculated aren't checked, so their cells are left blank. The sources, the customer's recipe and the
+calc's own rows are shown.
 """
 
 from __future__ import annotations
@@ -21,10 +24,10 @@ from anbud.granskning.zero_rows import NOT_FOUND
 
 ZERO_STATUS = {"explained": "Förklarad", "contradicted": "Motsägs", "not_found": "Ingen hänvisning hittad"}
 RULE_STATUS = {
-    "gap": "Kalkylen har för lite",
-    "ok": "Stämmer",
-    "no_post": "Ingen post i kalkylen",
-    "unknown": "Kalkylposten anger inget antal; ej prissatt",
+    "gap": "Jämför antalet med kalkylen",
+    "ok": "Ingen skillnad i kontrollens räkning, men antalet är inte styrkt",
+    "no_post": "Kontrollen kopplade ingen kalkylpost",
+    "unknown": "Kalkylposten anger inget antal",
 }
 RECIPE_STATUS = {
     "no_trigger": "Ingen hänvisning till en standard för uttag per rumstyp hittades.",
@@ -75,16 +78,16 @@ def _rule_rows(checks: ChecksReport) -> list[list[Any]]:
     return [
         [
             r.item,
-            _n(r.per_space),
+            None,  # per space, as the check read it
             ", ".join(r.space_types),
             f"{r.rule_where} · {r.rule_block_id}",
             r.rule_quote,
             len(r.spaces),
             ", ".join(r.spaces),
-            _n(r.required),
+            None,  # required, as the check calculated it
             r.post_id or "",
             _n(r.calc_quantity),
-            _n(r.gap),
+            None,  # the shortfall
             RULE_STATUS[r.status],
         ]
         for r in checks.space_rules
@@ -115,12 +118,12 @@ def _recipe_rows(checks: ChecksReport) -> list[list[Any]]:
         [
             r.room_type,
             r.item_kind,
-            UNMAPPED if r.unmapped else _n(r.calc_count),
+            UNMAPPED if r.unmapped else None,  # the calc's count per room is calculated
             ", ".join(r.posts),
             _n(r.recipe_count),
-            _n(r.rooms),
-            _n(r.gap_per_room),
-            _n(r.gap_quantity),
+            None,  # rooms
+            "Kontrollera" if r.gap_per_room is not None and r.gap_per_room > 0 else None,
+            None,  # the total shortfall
         ]
         for r in section.rows
     ]
@@ -151,10 +154,10 @@ def _recipe_lines(checks: ChecksReport) -> list[str]:
     if section.recipe_source:
         lines.append(f"Kundens recept: {section.recipe_source}")
     if any(r.unmapped for r in section.rows):
-        lines.append(f"«{UNMAPPED}»: ingen kalkylpost kopplad till receptraden; den prissätts inte.")
+        lines.append(f"«{UNMAPPED}»: kontrollen kopplade ingen kalkylpost till receptraden.")
     if section.rooms_unverified:
         rooms = ", ".join(section.rooms_unverified)
-        lines.append(f"Antal rum per lägenhet inte styrkt med citat för: {rooms}. De raderna prissätts inte.")
+        lines.append(f"Antal rum per lägenhet inte styrkt med citat för: {rooms}.")
     return lines
 
 
