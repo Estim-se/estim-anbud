@@ -183,6 +183,34 @@ def deadline_of(company_id: str, tender_id: str, root: Path | None = None) -> da
         return None
 
 
+BLIND, OPEN = "blind", "open"  # a tender's group in scoring (scoring plan v3.3)
+
+
+def tender_group(kind: str, deadline: datetime | None, local_now: datetime) -> tuple[str, str]:
+    """A tender's scoring group and its deadline state now: a held-out tender, a prospective one with no known
+    deadline, and one past its deadline are blind (their cut-off is their answers being added); a prospective tender
+    whose deadline is still open is open. Fixed at the tender's first attempt (`first_groups`)."""
+    if kind == "heldout":
+        state = "heldout"
+    elif deadline is None:
+        state = "unknown"
+    else:
+        state = "open" if intake._is_open(deadline, local_now) else "passed"
+    return (OPEN if state == "open" else BLIND), state
+
+
+def first_groups(records: list[dict[str, Any]]) -> dict[str, tuple[str, str]]:
+    """Per tender ("<co>/<t>"), the group and deadline state on its first started line that names them: every later
+    attempt of the tender takes the same, so a deadline added or passed later moves it in neither direction."""
+    found: dict[str, tuple[str, str]] = {}
+    for record in records:
+        exam = record.get("exam") if record.get("kind") == freeze.STARTED else None
+        tender = record.get("tender")
+        if isinstance(exam, dict) and isinstance(tender, str) and tender not in found and "group" in exam:
+            found[tender] = (str(exam["group"]), str(exam.get("deadline_state")))
+    return found
+
+
 @dataclass
 class Deadlines:
     open: int = 0
@@ -857,6 +885,7 @@ class Report:
     prep_failed: int = 0
     prep_stops: dict[str, int] = field(default_factory=dict)  # by category, one per tender that stopped
     prep_stops_kept: int = 0  # of those, stops kept from an earlier pass: the tender wasn't read again
+    groups: dict[str, int] = field(default_factory=dict)  # tenders per scoring group, as planned (`tender_group`)
     documents: int = 0
     skipped_by_type: dict[str, int] = field(default_factory=dict)
     pages: int = 0
@@ -1168,6 +1197,7 @@ def run_exam(
             if plans[t]:
                 _write_record(company_id, kind, t, records[t], root)
         report.combined = combine(company_id, status, root)
+        report.groups = _planned_groups(company_id, kind, tenders, found, local_now, root)
         _write_exam(exam, stamp, report, records, [])
         _say(report, say, say_total)
         return report
@@ -1186,9 +1216,11 @@ def run_exam(
             if (broken := runner.baseline_ready(variant_root(company_id, kind, v, root))) is not None:
                 raise _stop(broken)
     try:
-        attempts = freeze.exam_attempts(freeze.records(freeze.ledger_file(company_id, True, root), root))
+        sealed = freeze.records(freeze.ledger_file(company_id, True, root), root)
     except freeze.FreezeError as exc:
         raise ExamError(f"the sealed ledger: {exc}") from None
+    attempts = freeze.exam_attempts(sealed)
+    groups = first_groups(sealed)  # each tender's group, fixed at its first attempt; taken below for the rest
     report.spent_before_usd = round(sum(charged_usd(a) for found in attempts.values() for a in found), 2)
     left = sum(usd for (t, e, v), usd in run_estimates.items() if (f"{company_id}/{t}", e, v) not in attempts)
     left = round(left + _owed_elsewhere(company_id, kind, status, attempts, root), 2)
@@ -1216,7 +1248,16 @@ def run_exam(
                 report.runs_skipped_budget += 1
                 continue
             run_id = f"exam-{kind}-{t}-{engine}{'-' + variant if engine == 'baseline' else ''}-{stamp}"
-            fields = {"kind": kind, "engine": engine, "variant": variant, "input": VARIANT_LABELS[variant]}
+            key = f"{company_id}/{t}"
+            group, state = groups.get(key) or tender_group(kind, found[t], local_now)
+            fields = {
+                "kind": kind,
+                "engine": engine,
+                "variant": variant,
+                "input": VARIANT_LABELS[variant],
+                "group": group,
+                "deadline_state": state,
+            }
             # The gate: an attempt is never run again, so a run sent into a broken environment (a dirty or moved
             # checkout, no key, a refused key, the API out of reach) loses its pair for good. Each is checked at $0
             # before its started line is written.
@@ -1228,6 +1269,7 @@ def run_exam(
                 freeze.start_run(company_id, run_id, tender_id=t, exam={**fields, "cap_usd": cap}, root=root)
             except freeze.FreezeError as exc:
                 raise ExamError(f"a run couldn't be put on record, so it wasn't started: {exc}") from None
+            groups.setdefault(key, (group, state))  # the tender's later pairs take the group of its first attempt
             done.add((t, engine, variant))
             if engine == "granskning":
                 one = runner.granskning(roots[variant], company_id, t, run_id)
@@ -1297,6 +1339,39 @@ def run_exam(
     _write_exam(exam, stamp, report, records, runs)
     _say(report, say, say_total)
     return report
+
+
+def _planned_groups(
+    company_id: str,
+    kind: str,
+    tenders: list[str],
+    found: dict[str, datetime | None],
+    local_now: datetime,
+    root: Path | None,
+) -> dict[str, int]:
+    """Tenders per scoring group, as a paid pass would put them on record now: a tender with an attempt keeps the
+    group of its first one. Over every tender of the split, prep stops included: counted over the prepared ones only,
+    the blind count beside the deadlines line would show whether the held-out tender's prep stopped."""
+    try:
+        earlier = first_groups(freeze.records(freeze.ledger_file(company_id, True, root), root))
+    except freeze.FreezeError as exc:
+        raise ExamError(f"the sealed ledger: {exc}") from None
+    counts = {BLIND: 0, OPEN: 0}
+    for t in tenders:
+        group, _ = earlier.get(f"{company_id}/{t}") or tender_group(kind, found[t], local_now)
+        counts[group] += 1
+    return counts
+
+
+def _groups_line(groups: dict[str, int]) -> str | None:
+    """The planned group sizes over both splits: counts, printed by the $0 pass only, inside the one total."""
+    blind, open_ = groups.get(BLIND, 0), groups.get(OPEN, 0)
+    if not blind + open_:
+        return None
+    return (
+        f"groups, planned, over every tender of both splits: blind {blind}, open {open_} (a tender's group is fixed "
+        "at its first attempt; blind tenders are scored to the day their answers are added)"
+    )
 
 
 def _median(values: list[int]) -> int:
@@ -1760,6 +1835,8 @@ def run_both(
     total = combine(company_id, sh.load_ledger(paths.ledger_path(company_id, root)).status, root)
     for report in reports:
         report.combined = {**total, **({"paid": report.combined["paid"]} if "paid" in report.combined else {})}
+    # The planned groups, printed inside the one total by the $0 pass: the held-out tender is one of their counts.
+    total["groups"] = {g: sum(r.groups.get(g, 0) for r in reports) for g in (BLIND, OPEN)}
     _say_combined(total, say, dry_runs=not paid)
     if paid:
         if tuple(sorted(engines)) == tuple(sorted(ENGINES)) and not any(r.owed for r in reports):
@@ -1856,6 +1933,8 @@ def _say_combined(c: dict[str, Any], say: Callable[[str], None], dry_runs: bool 
     )
     for engine, (ok, total) in (q.get("dry_runs") or {}).items() if dry_runs else ():
         say(f"dry runs, both splits: {engine} {ok} of {total} reached the first model call")
+    if dry_runs and (line := _groups_line(c.get("groups") or {})):
+        say(line)
     if c.get("tenders", 0) < MIN_GROUP:
         say("both splits: fewer than 2 prepared tenders, so no sizes or estimates")
         return
