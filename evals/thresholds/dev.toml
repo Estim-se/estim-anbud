@@ -1,0 +1,27 @@
+# Pass marks for the development check on one dev tender (`anbud eval dev`), committed on 29 Nov 2026 before any paid
+# run of it. They are absolute. Old against new, and Kalkyl's total against the customer's bid, are reported beside
+# them and are never marks. Costs are for this tender's size.
+#
+# Only runs that count are measured against them: finished, fresh (every call paid for by the run itself, so never a
+# rebuild), on a clean tree and on this checkout's engine code (src/ without the evals, lenses/ and config/). Without
+# enough of them a mark is "not measured", never a pass.
+
+company_id = "co-001"
+tender_id = "t-0001"
+
+[granskning]
+# Every run shows every known catch to the reader: `surfaced` in `anbud.granskning.regress`, so a catch the lenses
+# found but ranking buried is a miss. The hash pins the set, which is a file in the data folder.
+known_catches = 5
+regression_sha256 = "4f8dce3dc3fd1d854363bba769ad87e14339bda992a9a990c8a07058b17897e9"
+# Planted defects both control runs miss (the structural detector and a calc-only run), all seeds together. A defect
+# is caught when a flag that matches it by rule is in the report the reader sees: shown, shown without a price, or
+# generic. A refuted or hidden flag isn't a catch. Matches left to a judge aren't catches either.
+planted_seeds = 2
+planted_share = 0.5
+max_cost_usd = 15.00 # each run, the planted arms included
+
+[kalkyl]
+fresh_runs = 10
+max_spread = 0.10 # (highest total - lowest total) / median total, over every fresh run given
+max_cost_usd = 3.00 # each run
