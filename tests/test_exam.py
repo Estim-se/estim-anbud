@@ -217,6 +217,9 @@ class FakeEngines(exam.Engines):
     def baseline_ready(self, vroot: Path) -> str | None:
         return None
 
+    def prep_files(self) -> dict[tuple[str, str], tuple[int, int]]:
+        return dict(getattr(self, "prep_cache", {}))
+
     def gate(self, launch_sha: str | None) -> str | None:  # the tree is the fake's own: only the API check is scripted
         kind = self.api_check()
         return None if kind is None else f"the API check failed ({kind})"

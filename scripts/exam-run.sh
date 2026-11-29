@@ -18,8 +18,10 @@
 #   disk       at least MIN_FREE_GB free on the data root's volume
 #   checkout   no changed or untracked file in the checkout
 #   commit     the checkout's HEAD is <commit>
-#   main       origin/main is <commit>, after a fetch
-#   key        the workspace's Keychain entry exists: its exit code only, the key is never read
+#   main       origin/main is <commit>, after a fetch that succeeded
+#   key        the workspace's Keychain entry can be read as a paid run will read it (`-w`), within KEY_TIMEOUT_S: a
+#              locked Keychain or an access prompt fails here, not in a paid run. The secret goes to /dev/null and is
+#              never kept or printed; only the exit code is
 #   eval lane  ANBUD_EVAL_LANE=1 in this environment (the exam refuses without it)
 #   running    no other pass started here is still running
 #
@@ -27,6 +29,7 @@
 #   log      the exam's own output: aggregates only, and no figure of the paid runs before the exam's one total
 #            (the engines' output stays in sealed storage)
 #   pid      the detached process; it lives as long as the exam
+#   pid_start  that process's start time (`ps -o lstart=`), so a pid reused after a reboot isn't taken for the exam
 #   exit     the exam's exit code, written when it ends
 #   command  and commit: what ran
 #
@@ -39,9 +42,10 @@
 set -euo pipefail
 
 MIN_FREE_GB=${MIN_FREE_GB:-10}
+KEY_TIMEOUT_S=${KEY_TIMEOUT_S:-20}
 # The exam's own status lines. Each split prints only its header, the prospective deadlines and the scoring plan; every
 # other count is one total over both splits, printed once after both (`both splits`, `dry runs, both splits`).
-STATUS_LINES='^(anbud eval|anbud: |deadlines:|dry runs, both splits|scoring plan:|paid exam|both splits|size checks|scaled stops|estimate:|estimate id:|warning:)'
+STATUS_LINES='^(anbud eval|anbud: |deadlines:|dry runs, both splits|prep: |scoring plan:|paid exam|both splits|size checks|scaled stops|estimate:|estimate id:|warning:)'
 
 die() {
   echo "exam-run: $*" >&2
@@ -67,13 +71,32 @@ report() { # name, 1 when it passed, what was found
   fi
 }
 
-alive() { # a run folder whose pass is still running
+started_at() { # a process's start time, or nothing when there's no such process
+  ps -o lstart= -p "$1" 2>/dev/null | sed 's/^ *//; s/ *$//' || true
+}
+
+alive() { # a run folder whose pass is still running: its pid is alive and is still the process it started as
   local pid
-  [ -f "$1/pid" ] && [ ! -f "$1/exit" ] && pid=$(cat "$1/pid") && kill -0 "$pid" 2>/dev/null
+  [ -f "$1/pid" ] && [ ! -f "$1/exit" ] && pid=$(cat "$1/pid") && kill -0 "$pid" 2>/dev/null || return 1
+  [ -f "$1/pid_start" ] || return 0 # a folder from before start times were kept
+  [ "$(started_at "$pid")" = "$(cat "$1/pid_start")" ]
+}
+
+with_timeout() { # seconds, then a command: its exit code, or 143 when it hasn't ended within the seconds
+  local seconds=$1 pid watcher code=0
+  shift
+  "$@" &
+  pid=$!
+  (sleep "$seconds" && kill -TERM "$pid" 2>/dev/null) &
+  watcher=$!
+  wait "$pid" || code=$?
+  kill "$watcher" 2>/dev/null || true
+  wait "$watcher" 2>/dev/null || true
+  return "$code"
 }
 
 preflight() { # co, commit, checkout
-  local co=$1 commit=$2 checkout=$3 root source free changed head main expected names code running=0
+  local co=$1 commit=$2 checkout=$3 root source free changed head main expected names code fetched found running=0
   root=$(data_root)
   FAILS=0
 
@@ -101,10 +124,12 @@ preflight() { # co, commit, checkout
   if [ -n "$expected" ] && [ "$head" = "$expected" ]; then flag=1; else flag=0; fi
   report commit "$flag" "HEAD ${head:0:7}, expected ${expected:0:7}"
 
-  git -C "$checkout" fetch --quiet origin main 2>/dev/null || true
+  # A failed fetch leaves the last fetched origin/main, which may be a commit main has moved on from.
+  if git -C "$checkout" fetch --quiet origin main 2>/dev/null; then fetched=1; else fetched=0; fi
   main=$(git -C "$checkout" rev-parse --verify --quiet origin/main || true)
-  if [ -n "$expected" ] && [ "$main" = "$expected" ]; then flag=1; else flag=0; fi
-  report main "$flag" "origin/main ${main:0:7}"
+  if [ "$fetched" = 1 ] && [ -n "$expected" ] && [ "$main" = "$expected" ]; then flag=1; else flag=0; fi
+  if [ "$fetched" = 1 ]; then found="origin/main ${main:0:7}"; else found="the fetch failed"; fi
+  report main "$flag" "$found"
 
   # The Keychain service and the workspace (its account) as the harness reads them; neither is a secret.
   names=$(cd "$checkout" && uv run --quiet --frozen python -c \
@@ -112,10 +137,12 @@ preflight() { # co, commit, checkout
     2>/dev/null | tail -1 || true)
   [[ $names =~ ^[a-z0-9-]+\ [a-z0-9-]+$ ]] || names="unknown unknown"
   code=0
-  # Without -w or -g the entry's secret is never read; only whether it exists, by the exit code.
-  security find-generic-password -s "${names% *}" -a "${names#* }" >/dev/null 2>&1 || code=$?
+  # -w reads the secret as a paid run will; it goes straight to /dev/null and only the exit code is kept.
+  with_timeout "$KEY_TIMEOUT_S" security find-generic-password -s "${names% *}" -a "${names#* }" -w \
+    >/dev/null 2>&1 </dev/null || code=$?
   if [ "$code" = 0 ]; then flag=1; else flag=0; fi
-  report key "$flag" "Keychain entry for workspace ${names#* }: exit $code"
+  if [ "$code" = 143 ]; then found=", no answer within ${KEY_TIMEOUT_S} s"; else found=""; fi
+  report key "$flag" "Keychain entry for workspace ${names#* }, read: exit $code$found"
 
   if [ "${ANBUD_EVAL_LANE:-}" = 1 ]; then flag=1; else flag=0; fi
   report "eval lane" "$flag" "ANBUD_EVAL_LANE=${ANBUD_EVAL_LANE:-unset}"
@@ -145,6 +172,7 @@ launch() { # run folder, checkout, then the arguments to `anbud`
     "$checkout" "$@" </dev/null >/dev/null 2>&1 &
   pid=$!
   echo "$pid" >"$dir/pid"
+  started_at "$pid" >"$dir/pid_start"
   echo "exam-run: started, pid $pid, folder $dir"
 }
 
