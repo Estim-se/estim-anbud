@@ -22,22 +22,27 @@ the number per object times the object count. A count the quotes don't write is 
 one: then the recipe's count for that room type and catalog item (labelled with the recipe's source), else one per
 object for a count unit (labelled "Antagande"), else "Saknar mängd" with the multiplier shown. A complete-installation
 passage becomes one line per recipe item and room type, each citing the passage and the counted rows, unless a
-requirement already states that item for that room type.
+requirement replaces it: a requirement for that room type replaces its item there, and one that isn't per object
+replaces its item in every room only when it states a quantity and no location. The requirement's post says which
+recipe quantities it replaced, and when a passage is fully covered. A located, lump-sum or missing-quantity
+requirement replaces nothing across rooms; it and the recipe's posts for the same item both stay, with a note to check
+for double counting.
 
 **Posts.** Requirement lines are grouped by scope, catalog item (or, without one, the normalised description), type
 code, unit family and the object kind they multiply by. Inside a post, lines are grouped by location: the same
-quantity stated twice counts once, a record marked additive adds, and different quantities for the same location are
-a conflict priced at the lower value with a visible note. Locations add up. A line per object multiplies the whole
-count of its kind, so its location never splits it: per-object lines are one group, and naming a room twice never
-counts its objects twice. Quantities from per-space rules
-(`DerivedQuantity`, common spaces) are posts of their own, labelled with the rule's source.
+quantity stated twice counts once (with a note naming the blocks when they differ), a record marked additive adds,
+and different quantities for the same location are a conflict priced at the lower value with a visible note.
+Locations add up. A line per object multiplies the whole count of its kind, so its location never splits it:
+per-object lines are one group, and naming a room twice never counts its objects twice. Quantities from per-space
+rules (`DerivedQuantity`, common spaces) are posts of their own, labelled with the rule's source.
 
 **Catalog mapping.** A post's catalog item must exist and its unit must be in the same family as the post's (counts,
 length, area, volume, hours). A post without a usable item is "Saknar pris", never priced on the nearest item.
 
 **Kronor.** Decimal, from the shared catalog's figures: material = quantity × unit price; hours = quantity × hours
-per unit; labour = hours × hourly rate; each rounded to öre (hours to hundredths). Options are priced outside the
-total; excluded and other-trade posts are listed, never priced.
+per unit; labour = hours × hourly rate; each rounded to öre (hours to hundredths). An item with neither a price nor
+hours above zero has no figures: "Saknar pris", never 0 kr. Options are priced outside the total; excluded and
+other-trade posts are listed, never priced.
 """
 
 from __future__ import annotations
@@ -117,6 +122,7 @@ _UNIT_FAMILIES = {
 }
 ORE = Decimal("0.01")
 CODE_BASIS = "objektlistan läst av kod (som appens objektmodell)"
+OVERLAP_NOTE = "Kontrollera möjlig dubbelräkning"
 
 
 def unit_family(unit: str) -> str:
@@ -412,6 +418,7 @@ class Line:
     catalog_id: str | None = None  # the item, when the line is a recipe count
     unit: str | None = None
     assumed: bool = False  # the count per object is ASSUMED_PER_OBJECT: no number written, no recipe count
+    recipe_notes: list[str] = field(default_factory=list)  # recipe quantities replaced, or a possible overlap
 
 
 def line_of(
@@ -526,6 +533,20 @@ class Post:
         return self.status == "Prissatt" and self.scope in ("included", "unclear")
 
 
+def _repeated_in(items: list[Line], quantity: Decimal) -> list[str]:
+    """The blocks behind a non-additive quantity that is counted once but comes from different blocks, else none. They
+    may repeat one fact or be separate rows; code can't tell. A complete-installation passage's lines are left out:
+    their quantity is the recipe's, not one the blocks state."""
+    same = [
+        ln.record
+        for ln in items
+        if ln.quantity == quantity and not ln.record.record.additive and not ln.record.record.complete_installation
+    ]
+    if len({frozenset(v.block_ids) for v in same}) < 2:
+        return []
+    return list(dict.fromkeys(b for v in same for b in v.block_ids))
+
+
 def _post_quantity(lines: list[Line]) -> tuple[Decimal | None, list[str]]:
     by_loc: dict[str, list[Line]] = defaultdict(list)
     for ln in lines:
@@ -545,12 +566,15 @@ def _post_quantity(lines: list[Line]) -> tuple[Decimal | None, list[str]]:
         q = base[0] if base else Decimal(0)
         if len(base) > 1:
             notes.append(f"Konflikt{where}: {' / '.join(_num(b) for b in base)} – lägsta används")
+        if base and (blocks := _repeated_in(items, q)):
+            notes.append(f"Samma mängd{where} ({_num(q)}) finns i flera block och räknas en gång: {', '.join(blocks)}")
         q += sum(extra, Decimal(0))
         total = q if total is None else total + q
     for ln in lines:
         extra_notes = [ln.note, f"Antal per objekt enligt {ln.recipe}" if ln.recipe else None]
         extra_notes.append(ASSUMED_NOTE if ln.assumed else None)
         extra_notes.append(ln.objects.note if ln.objects else None)
+        extra_notes += ln.recipe_notes
         for note in extra_notes:
             if note and note not in notes:
                 notes.append(note)
@@ -613,30 +637,58 @@ def _apartment_rooms(kind: str) -> set[str]:
     return {kind, *APARTMENT_ROOMS} if kind == "apartment" else {kind}
 
 
-def _covered(c: Count, explicit: set[tuple[str, str]]) -> bool:
-    return (c.room, c.item.id) in explicit or ("*", c.item.id) in explicit
+Explicit = dict[tuple[str, str], list[VerifiedRecord]]  # (room type or "*", catalog id) -> requirements
+IN_CONTRACT = ("included", "unclear")
 
 
-def _recipe_lines(
-    v: VerifiedRecord, objects: dict[str, ObjectCount], recipe: BoundRecipe | None, explicit: set[tuple[str, str]]
-) -> list[Line]:
+def _replaces_in(r: QuantityRecord) -> str | None:
+    """Where a requirement replaces the recipe's count of its item: in its own room type, in every room ("*") when it
+    isn't per object and states a quantity and no location, else nowhere. One named place, a lump sum or a missing
+    quantity says nothing about the other rooms."""
+    if r.per_object:
+        return r.per_object
+    if r.quantity_source == "stated" and r.quantity is not None and not _norm(r.location):
+        return "*"
+    return None
+
+
+def _replacing(c: Count, explicit: Explicit) -> list[VerifiedRecord]:
+    """The requirements that replace this recipe count, if any."""
+    return explicit.get((c.room, c.item.id), []) + explicit.get(("*", c.item.id), [])
+
+
+def _recipe_lines(v: VerifiedRecord, objects: dict[str, ObjectCount], wanted: list[Count]) -> list[tuple[Count, Line]]:
     """A complete-installation passage, room by room from the recipe: one line per recipe item and room type with
-    objects, unless a requirement already states that item for that room type (or for the whole contract)."""
-    kind = v.record.per_object or "apartment"
+    objects."""
     out = []
-    for c in recipe.for_rooms(_apartment_rooms(kind)) if recipe else []:
-        if _covered(c, explicit):
-            continue
+    for c in wanted:
         obj = objects.get(c.room)
         if obj is None or not obj.count:
             continue
         one, many = OBJECT_LABELS[c.room]
         basis = f"{_num(c.count)} per {one} ({c.label}) × {_num(obj.count)} {many}"
         name = f"{c.item.name}, {many}"
-        out.append(
-            Line(v, c.count * obj.count, basis, obj.conflict, c.room, obj, c.label, name, c.item.id, c.item.unit)
-        )
+        ln = Line(v, c.count * obj.count, basis, obj.conflict, c.room, obj, c.label, name, c.item.id, c.item.unit)
+        out.append((c, ln))
     return out
+
+
+def _note_overlaps(beside: list[Line], made: list[Line]) -> None:
+    """A requirement that replaced nothing and the recipe lines left for its item may count the same work: both posts
+    say so, the recipe's with the requirements' blocks. Passages outside the contract aren't in the total."""
+    stated: dict[str | None, list[Line]] = defaultdict(list)
+    for ln in beside:
+        stated[ln.record.record.catalog_id].append(ln)
+    for item, lines in stated.items():
+        same = [m for m in made if m.catalog_id == item and m.record.record.scope in IN_CONTRACT]
+        if not same:
+            continue
+        rooms = ", ".join(dict.fromkeys(OBJECT_LABELS[m.per][1] for m in same if m.per))
+        blocks = ", ".join(dict.fromkeys(b for ln in lines for b in ln.record.block_ids))
+        for ln in lines:
+            ln.recipe_notes.append(f"{OVERLAP_NOTE}: receptet räknar också posten i {rooms}")
+        for m in same:
+            m.recipe_notes.append(f"{OVERLAP_NOTE}: posten anges också för sig i block {blocks}")
 
 
 def build_posts(
@@ -653,30 +705,55 @@ def build_posts(
     groups: dict[tuple[str, ...], list[Line]] = defaultdict(list)
     dropped: dict[tuple[str, ...], str] = {}
     requirements = [v for v in records if v.record.record_kind == "requirement"]
-    explicit: set[tuple[str, str]] = set()
+    explicit: Explicit = defaultdict(list)
+    beside_ids: set[str] = set()  # requirements for a recipe item that replace none of its recipe counts
     for v in requirements:
         r = v.record
-        if not r.complete_installation and r.catalog_id and r.scope in ("included", "unclear"):
+        if not r.complete_installation and r.catalog_id and r.scope in IN_CONTRACT:
             if _usable(catalog, r.catalog_id, r.unit) is None:
-                explicit.add((r.per_object or "*", r.catalog_id))
+                where = _replaces_in(r)
+                if where is None:
+                    beside_ids.add(v.id)
+                else:
+                    explicit[(where, r.catalog_id)].append(v)
+    own: dict[str, Line] = {}  # requirement -> its line, for the notes on what it replaced
+    recipe_made: list[Line] = []
+    replaced: dict[str, list[str]] = defaultdict(list)  # requirement -> the recipe quantities it replaced
+    covered: dict[str, list[str]] = defaultdict(list)  # requirement -> the fully covered passages it is part of
     for v in requirements:
         r = v.record
         if r.complete_installation:
-            made = _recipe_lines(v, objects, recipe, explicit)
-            for ln in made:
-                unit = ln.unit or "st"
-                groups[(r.scope, ln.catalog_id or "", "", "", unit_family(unit), ln.per or "")].append(ln)
             wanted = recipe.for_rooms(_apartment_rooms(r.per_object or "apartment")) if recipe else []
-            if made or (wanted and all(_covered(c, explicit) for c in wanted)):
+            made = []
+            for c, ln in _recipe_lines(v, objects, wanted):
+                by = _replacing(c, explicit)
+                for w in by:
+                    replaced[w.id].append(f"{OBJECT_LABELS[c.room][1]} {_num(ln.quantity)} {c.item.unit}")
+                if not by:
+                    made.append(ln)
+                    groups[(r.scope, c.item.id, "", "", unit_family(c.item.unit or "st"), c.room)].append(ln)
+            recipe_made += made
+            fully = bool(wanted) and all(_replacing(c, explicit) for c in wanted)
+            if fully:
+                for rid in dict.fromkeys(w.id for c in wanted for w in _replacing(c, explicit)):
+                    covered[rid].append(", ".join(v.block_ids))
+            if made or fully:
                 continue  # covered room by room, by the recipe or by stated requirements
             # No recipe, or no counted rooms for it: one post missing its quantity, with the multiplier shown.
         problem = _usable(catalog, r.catalog_id, r.unit)
         cid = None if problem else r.catalog_id
         per = r.per_object if r.quantity_source == "per_object" else None
         key = (r.scope, cid or "", "" if cid else _norm(r.what), _norm(r.type_code), unit_family(r.unit), per or "")
-        groups[key].append(line_of(v, objects, recipe, cid))
+        own[v.id] = line_of(v, objects, recipe, cid)
+        groups[key].append(own[v.id])
         if problem:
             dropped.setdefault(key, f"förslag avvisat: {problem}")
+    for rid, what in replaced.items():
+        own[rid].recipe_notes.append(f"Ersätter receptets mängd: {'; '.join(dict.fromkeys(what))}")
+    for rid, passages in covered.items():
+        blocks = "; ".join(dict.fromkeys(passages))
+        own[rid].recipe_notes.append(f"Komplett installation ({blocks}) täcks helt av angivna krav, inget ur receptet")
+    _note_overlaps([own[rid] for rid in own if rid in beside_ids], recipe_made)
     for n, d in enumerate(derived or [], 1):
         name = "" if d.catalog_id else _norm(d.name)
         groups[(d.scope, d.catalog_id or "", name, "", unit_family(d.unit), d.label)].append(_derived_line(n, d))
@@ -723,8 +800,9 @@ def _dec(value: float | None) -> Decimal:
 
 def price_posts(posts: list[Post], catalog: Catalog, repetition: Repetition | None = None) -> None:
     """Priced as `granskning.catalog.Catalog.unit_cost` defines a unit (hours x rate + material), in Decimal. A missing
-    unit price counts as 0 when hours are given, and the other way round; hours without a rate can't be priced. With a
-    repetition table, a count post's hours take its average factor (`repetition.Repetition.hours_factor`), noted."""
+    unit price counts as 0 when hours are above zero, and the other way round; an item with neither above zero has no
+    figures, and hours without a rate can't be priced. With a repetition table, a count post's hours take its average
+    factor (`repetition.Repetition.hours_factor`), noted."""
     for post in posts:
         item: CatalogItem | None = catalog.find(post.catalog_id) if post.catalog_id else None
         post.category = (item.category or "") if item else ""
@@ -741,7 +819,7 @@ def price_posts(posts: list[Post], catalog: Catalog, repetition: Repetition | No
         if item is None:
             post.status = "Saknar pris"
             continue
-        if item.unit_price is None and item.hours is None:
+        if not item.unit_price and not item.hours:  # both zero or empty: no figures, never 0 kr
             post.status = "Saknar pris"
             post.notes.append("katalogposten saknar pris och tid")
             continue

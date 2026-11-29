@@ -248,7 +248,8 @@ def test_per_object_lines_never_add_up_across_locations(catalog) -> None:
     ]
     verified = _verified(records)
     posts = {p.catalog_id: p for p in build_posts(verified, count_objects(verified), catalog)}
-    assert posts["uttag-dubbelt"].quantity == Decimal(3) and not posts["uttag-dubbelt"].notes
+    assert posts["uttag-dubbelt"].quantity == Decimal(3)
+    assert posts["uttag-dubbelt"].notes == ["Samma mängd (3) finns i flera block och räknas en gång: a1, a2"]
     assert posts["kabelstege"].quantity == Decimal(85)
 
 
